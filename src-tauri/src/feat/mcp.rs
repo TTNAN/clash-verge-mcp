@@ -142,13 +142,13 @@ impl VergeApi for VergeAppApi {
     }
 
     async fn profile_content(&self, uid: &str) -> Result<String> {
-        crate::cmd::profile::read_profile_file(uid.to_string())
+        crate::cmd::profile::read_profile_file(uid.into())
             .await
             .map_err(|e| anyhow::anyhow!(format!("{e:?}")))
     }
 
     async fn refresh_profile(&self, uid: &str) -> Result<serde_json::Value> {
-        crate::cmd::profile::update_profile(uid.to_string(), None)
+        crate::cmd::profile::update_profile(uid.into(), None)
             .await
             .map_err(|e| anyhow::anyhow!(format!("{e:?}")))?;
         Ok(serde_json::json!({"refreshed": uid}))
