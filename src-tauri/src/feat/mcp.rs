@@ -123,7 +123,7 @@ impl CoreApi for MihomoCoreApi {
             .await?;
         tokio::time::sleep(std::time::Duration::from_secs(u64::from(seconds))).await;
         let _ = Handle::mihomo().disconnect(ws, Some(2)).await;
-        let samples = collected.lock().map(|g| g.clone()).unwrap_or_default();
+        let samples = collected.lock().map_or_default(|g| g.clone());
         let n = samples.len() as u64;
         let (sum_up, sum_down) = samples.iter().fold((0u64, 0u64), |(a, b), (u, d)| (a + u, b + d));
         let peak_up = samples.iter().map(|s| s.0).max().unwrap_or(0);
