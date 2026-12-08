@@ -23,12 +23,13 @@
 
 - **34 个 MCP 工具**：节点与策略组管理、延迟测试、连接与流量查看、规则/规则集查询、运行模式切换（与 GUI 状态同步）、系统代理与 TUN 状态查看、订阅的查看/更新/切换、配置场景（scenes）的保存与一键切换等。
 - **MCP 设置页**：应用内"设置 → MCP 服务器"一键启停、修改端口、查看/重新生成令牌、查看最近调用审计记录。
-- **OAuth 2.1 授权服务器**：动态客户端注册（RFC 7591）、授权码 + PKCE S256、刷新令牌轮换（RFC 6749/7636），让 ChatGPT 工作区等只支持 OAuth 的云端客户端也能接入。
+- **OAuth 2.1 授权服务器**（默认关闭，`mcp.json` 中 `oauth_enabled: true` 开启）：动态客户端注册（RFC 7591）、授权码 + PKCE S256、刷新令牌轮换（RFC 6749/7636），让 ChatGPT 工作区等只支持 OAuth 的云端客户端也能接入。
 - **安全层**：
   - 只监听 `127.0.0.1`，且代码强制校验，无法绑定到公网地址；
   - 所有请求必须携带 Bearer 令牌（或 OAuth 访问令牌）；
   - 破坏性操作（删除订阅、切换场景等）需要一次性确认令牌二次确认；
-  - 配置写入自动快照，健康检查失败自动回滚；
+  - OAuth 授权页三重防护：批准前必须输入本地静态令牌（常量时间比较）、表单携带一次性 CSRF 令牌、拒绝跨站 Origin；注册端点仅接受 https 或本机回环的 redirect_uri，网页无法跨站伪造授权；
+  - 配置写入先验证补丁真正生效，失败只回滚改动过的键；模式切换经应用统一入口，与 GUI、托盘、配置文件实时一致；
   - 全部调用写入 JSONL 审计日志，设置页可直接查看。
 
 ## 下载安装
@@ -37,8 +38,8 @@
 
 | 版本 | 说明 | 下载 |
 | :--- | :--- | :--- |
-| Windows x64 标准版 | 系统已装 WebView2 运行时 | [x64-setup.exe](https://github.com/TTNAN/clash-verge-rev/releases/download/autobuild/Clash.Verge_2.6.0%2Bautobuild.1208.982ff93_x64-setup.exe) |
-| Windows x64 内置 WebView2 版 | 免装运行时，体积较大 | [x64_fixed_webview2-setup.exe](https://github.com/TTNAN/clash-verge-rev/releases/download/autobuild/Clash.Verge_2.6.0%2Bautobuild.1208.982ff93_x64_fixed_webview2-setup.exe) |
+| Windows x64 标准版 | 系统已装 WebView2 运行时 | [x64-setup.exe](https://github.com/TTNAN/clash-verge-rev/releases/download/autobuild/Clash.Verge_2.6.0%2Bautobuild.1208.06da623_x64-setup.exe) |
+| Windows x64 内置 WebView2 版 | 免装运行时，体积较大 | [x64_fixed_webview2-setup.exe](https://github.com/TTNAN/clash-verge-rev/releases/download/autobuild/Clash.Verge_2.6.0%2Bautobuild.1208.06da623_x64_fixed_webview2-setup.exe) |
 
 其他平台（Linux / macOS）及历史版本见 [AutoBuild Release](https://github.com/TTNAN/clash-verge-rev/releases/tag/autobuild)。
 
@@ -84,7 +85,7 @@
 
 - 服务器**只监听本机回环地址**，令牌为高强度随机串，请像对待密码一样对待它。
 - 如需从云端客户端访问，请**只通过文档中的 cloudflared 命名隧道方案**暴露，并建议叠加 Cloudflare WAF 的 IP 白名单；切勿修改代码把服务直接绑到公网。
-- 重新生成令牌会使所有已配置的客户端失效；OAuth 访问令牌 1 小时过期、刷新令牌 30 天且每次使用即轮换。
+- 重新生成令牌会使所有已配置的客户端失效，并**同时吊销全部 OAuth 令牌**（设置页操作前会弹确认框）；OAuth 访问令牌 1 小时过期、刷新令牌 30 天且每次使用即轮换。
 
 ## 上游与致谢
 
