@@ -115,6 +115,12 @@ pub trait VergeApi: Send + Sync + 'static {
     async fn profiles(&self) -> Result<serde_json::Value>;
     /// Switch the active profile (app-level: re-render + core reload).
     async fn switch_profile(&self, uid: &str) -> Result<serde_json::Value>;
+    /// Verge application settings (ports, toggles, autostart, ...).
+    async fn verge_config(&self) -> Result<serde_json::Value>;
+    /// The fully rendered running config as YAML (contains proxy credentials).
+    async fn runtime_yaml(&self) -> Result<String>;
+    /// Recent core log lines captured by the app.
+    async fn runtime_logs(&self) -> Result<serde_json::Value>;
 }
 
 /// Handle to a running MCP server instance.

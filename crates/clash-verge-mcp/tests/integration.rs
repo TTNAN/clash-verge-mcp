@@ -126,6 +126,18 @@ impl VergeApi for MockVerge {
         }))
     }
 
+    async fn verge_config(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({"verge_mixed_port": 7897}))
+    }
+
+    async fn runtime_yaml(&self) -> Result<String> {
+        Ok("mixed-port: 7897".to_string())
+    }
+
+    async fn runtime_logs(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({"mihomo core": []}))
+    }
+
     async fn switch_profile(&self, uid: &str) -> Result<Value> {
         if !["sub-a", "sub-b"].contains(&uid) {
             anyhow::bail!("profile {uid} not found");

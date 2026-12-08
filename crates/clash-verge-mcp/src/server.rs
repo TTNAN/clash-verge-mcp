@@ -516,6 +516,46 @@ impl ClashVergeMcp {
     }
 
     #[tool(
+        description = "Read the Clash Verge application settings: ports, system proxy and TUN toggles, autostart, theme, etc."
+    )]
+    async fn get_verge_config(&self) -> Result<CallToolResult, McpError> {
+        let Some(verge) = self.state.verge.clone() else {
+            return err("app-level tools are not available in this build");
+        };
+        self.read("get_verge_config", "{}", async move { verge.verge_config().await })
+            .await
+    }
+
+    #[tool(
+        description = "Read the fully rendered running config as YAML text. NOTE: contains proxy server credentials and subscription details."
+    )]
+    async fn get_runtime_yaml(&self) -> Result<CallToolResult, McpError> {
+        let Some(verge) = self.state.verge.clone() else {
+            return err("app-level tools are not available in this build");
+        };
+        match verge.runtime_yaml().await {
+            Ok(yaml) => {
+                self.state.audit("get_runtime_yaml", "{}", "ok", None);
+                Ok(CallToolResult::success(vec![ContentBlock::text(yaml)]))
+            }
+            Err(e) => {
+                self.state
+                    .audit("get_runtime_yaml", "{}", "error", Some(&e.to_string()));
+                Err(internal("read runtime yaml", e))
+            }
+        }
+    }
+
+    #[tool(description = "Read recent core log lines captured by the app (for diagnosing core errors)")]
+    async fn get_runtime_logs(&self) -> Result<CallToolResult, McpError> {
+        let Some(verge) = self.state.verge.clone() else {
+            return err("app-level tools are not available in this build");
+        };
+        self.read("get_runtime_logs", "{}", async move { verge.runtime_logs().await })
+            .await
+    }
+
+    #[tool(
         description = "Switch the active Clash Verge profile by uid (re-renders config and reloads the core). Returns a single-use confirmation token; call confirm_action with it to execute."
     )]
     async fn switch_profile(
