@@ -24,10 +24,14 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-/// Access tokens live this long; refresh tokens do not expire but rotate.
-const ACCESS_TOKEN_TTL_SECS: u64 = 30 * 24 * 3600;
+/// Access tokens live one hour.
+const ACCESS_TOKEN_TTL_SECS: u64 = 3600;
+/// Refresh tokens live 30 days from the original grant and rotate on use.
+const REFRESH_TOKEN_TTL_SECS: u64 = 30 * 24 * 3600;
 /// Authorization codes are single-use and expire quickly.
 const CODE_TTL_SECS: u64 = 600;
+/// CSRF tokens for the consent form are single-use and expire quickly.
+const CSRF_TTL_SECS: u64 = 600;
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -59,6 +63,12 @@ struct TokenRecord {
     expires_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RefreshRecord {
+    client_id: String,
+    expires_at: u64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct OAuthStore {
     #[serde(default)]
@@ -68,13 +78,17 @@ struct OAuthStore {
     #[serde(default)]
     access_tokens: HashMap<String, TokenRecord>,
     #[serde(default)]
-    refresh_tokens: HashMap<String, String>, // refresh_token -> client_id
+    refresh_records: HashMap<String, RefreshRecord>,
 }
 
 /// Shared OAuth state; persisted as JSON after every mutation.
 pub struct OAuthServer {
     store: Mutex<OAuthStore>,
     path: Option<PathBuf>,
+    /// Live single-use CSRF tokens for the consent form (never persisted).
+    csrf: Mutex<HashMap<String, u64>>,
+    /// The local static bearer token; approving consent requires re-entering it.
+    expected_token: Option<std::sync::Arc<str>>,
 }
 
 impl OAuthServer {
@@ -87,17 +101,80 @@ impl OAuthServer {
             }
             _ => OAuthStore::default(),
         };
-        Ok(Self {
+        let server = Self {
             store: Mutex::new(store),
             path: path.map(Path::to_path_buf),
-        })
+            csrf: Mutex::new(HashMap::new()),
+            expected_token: None,
+        };
+        server.prune_expired();
+        server.persist();
+        Ok(server)
+    }
+
+    /// Arm the consent gate with the local static bearer token.
+    pub fn set_expected_token(&mut self, token: std::sync::Arc<str>) {
+        self.expected_token = Some(token);
+    }
+
+    /// Drop every code and token (used when the static token is regenerated).
+    pub fn revoke_all(&self) {
+        if let Ok(mut store) = self.store.lock() {
+            store.codes.clear();
+            store.access_tokens.clear();
+            store.refresh_records.clear();
+        }
+        self.persist();
+    }
+
+    /// Remove expired codes and tokens.
+    fn prune_expired(&self) {
+        let t = now();
+        if let Ok(mut store) = self.store.lock() {
+            store.codes.retain(|_, c| c.expires_at > t);
+            store.access_tokens.retain(|_, r| r.expires_at > t);
+            store.refresh_records.retain(|_, r| r.expires_at > t);
+        }
+    }
+
+    /// Issue a single-use CSRF token for the consent form.
+    fn new_csrf(&self) -> String {
+        let token = random_id();
+        let t = now();
+        if let Ok(mut csrf) = self.csrf.lock() {
+            csrf.retain(|_, exp| *exp > t);
+            csrf.insert(token.clone(), t + CSRF_TTL_SECS);
+        }
+        token
+    }
+
+    /// Consume a CSRF token; true when it was live.
+    fn take_csrf(&self, token: &str) -> bool {
+        let Ok(mut csrf) = self.csrf.lock() else {
+            return false;
+        };
+        csrf.remove(token).is_some_and(|exp| exp > now())
+    }
+
+    /// True when the consent form's token field matches the static token.
+    fn consent_token_ok(&self, given: &str) -> bool {
+        match &self.expected_token {
+            Some(expected) => crate::auth::constant_time_eq(given.as_bytes(), expected.as_bytes()),
+            None => false,
+        }
     }
 
     fn persist(&self) {
         let Some(path) = &self.path else { return };
+        self.prune_expired();
         let Ok(store) = self.store.lock() else { return };
         if let Ok(raw) = serde_json::to_string_pretty(&*store) {
             let _ = std::fs::write(path, raw);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
         }
     }
 
@@ -175,23 +252,27 @@ impl OAuthServer {
         if URL_SAFE_NO_PAD.encode(digest) != auth.code_challenge {
             return Err("PKCE verification failed");
         }
-        Ok(self.issue_tokens(&auth.client_id))
+        Ok(self.issue_tokens(&auth.client_id, now() + REFRESH_TOKEN_TTL_SECS))
     }
 
     fn refresh(&self, refresh_token: &str) -> Result<serde_json::Value, &'static str> {
-        let client_id = {
+        let record = {
             let Ok(mut store) = self.store.lock() else {
                 return Err("store unavailable");
             };
-            store.refresh_tokens.remove(refresh_token)
+            store.refresh_records.remove(refresh_token)
         };
-        let Some(client_id) = client_id else {
+        let Some(record) = record else {
             return Err("invalid refresh token");
         };
-        Ok(self.issue_tokens(&client_id))
+        if record.expires_at <= now() {
+            return Err("refresh token expired");
+        }
+        // Rotation keeps the absolute expiry of the original grant.
+        Ok(self.issue_tokens(&record.client_id, record.expires_at))
     }
 
-    fn issue_tokens(&self, client_id: &str) -> serde_json::Value {
+    fn issue_tokens(&self, client_id: &str, refresh_expires_at: u64) -> serde_json::Value {
         let access = random_id();
         let refresh = random_id();
         let t = now();
@@ -206,7 +287,13 @@ impl OAuthServer {
                     expires_at: t + ACCESS_TOKEN_TTL_SECS,
                 },
             );
-            store.refresh_tokens.insert(refresh.clone(), client_id.to_string());
+            store.refresh_records.insert(
+                refresh.clone(),
+                RefreshRecord {
+                    client_id: client_id.to_string(),
+                    expires_at: refresh_expires_at,
+                },
+            );
         }
         self.persist();
         serde_json::json!({
@@ -238,6 +325,55 @@ pub(crate) fn issuer_from(req: &Request<Body>) -> String {
         }
     };
     format!("{scheme}://{host}")
+}
+
+/// Redirect URIs must be https, or http on a loopback host (native/dev clients).
+fn redirect_uri_allowed(uri: &str) -> bool {
+    if let Some(rest) = uri.strip_prefix("https://") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = uri.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return is_loopback_authority(authority);
+    }
+    false
+}
+
+/// True when an authority (host[:port]) names a loopback host. Handles
+/// bracketed IPv6 and strips any userinfo.
+fn is_loopback_authority(authority: &str) -> bool {
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Percent-encode everything outside the URI unreserved set.
+fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Append query parameters to a redirect URI without breaking an existing
+/// query string or leaking a fragment.
+fn build_redirect(uri: &str, params: &[(&str, &str)]) -> String {
+    let base = uri.split('#').next().unwrap_or(uri);
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let query = params
+        .iter()
+        .map(|(k, v)| format!("{k}={}", url_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{base}{separator}{query}")
 }
 
 fn escape_html(s: &str) -> String {
@@ -302,6 +438,12 @@ pub async fn register(State(oauth): State<std::sync::Arc<OAuthServer>>, body: St
     if redirect_uris.is_empty() {
         return oauth_error("invalid_redirect_uri", "redirect_uris is required");
     }
+    if let Some(bad) = redirect_uris.iter().find(|u| !redirect_uri_allowed(u)) {
+        return oauth_error(
+            "invalid_redirect_uri",
+            &format!("redirect_uri must be https, or http on a loopback host: {bad}"),
+        );
+    }
     let client_id = oauth.register_client(req.client_name.clone(), redirect_uris.clone());
     (
         StatusCode::CREATED,
@@ -334,7 +476,7 @@ pub struct AuthorizeQuery {
     resource: Option<String>,
 }
 
-fn consent_page(q: &AuthorizeQuery, client_name: &str) -> String {
+fn consent_page(q: &AuthorizeQuery, client_name: &str, csrf: &str) -> String {
     let hidden = |name: &str, value: &Option<String>| {
         value
             .as_deref()
@@ -350,11 +492,14 @@ button{{font-size:1rem;padding:.6rem 1.4rem;margin-right:.8rem;border-radius:6px
 <p><b>{}</b> wants to control this Clash Verge instance through its MCP server (34 tools: proxies, profiles, core control).</p>
 <p>Callback: <code>{}</code></p>
 <form method="post" action="/oauth/authorize">
-{}{}{}{}{}{}
+{}{}{}{}{}{}{}
+<p><label for="token">Local MCP token / 本地 MCP 令牌 (required 必填):</label><br>
+<input type="password" id="token" name="token" required autocomplete="off"
+ style="width:100%;padding:.5rem;margin:.4rem 0 1rem;box-sizing:border-box"></p>
 <button class="ok" type="submit" name="decision" value="approve">Approve</button>
 <button type="submit" name="decision" value="deny">Deny</button>
 </form>
-<p style="color:#666;font-size:.85rem">Approving issues a long-lived token. Regenerate or revoke by restarting with a new MCP token.</p>
+<p style="color:#666;font-size:.85rem">Approving issues an access token valid for 1 hour (refresh 30 days). Regenerating the MCP token in settings revokes everything.</p>
 </body></html>"#,
         escape_html(client_name),
         escape_html(q.redirect_uri.as_deref().unwrap_or("")),
@@ -364,6 +509,7 @@ button{{font-size:1rem;padding:.6rem 1.4rem;margin-right:.8rem;border-radius:6px
         hidden("code_challenge", &q.code_challenge),
         hidden("code_challenge_method", &q.code_challenge_method),
         hidden("scope", &q.scope),
+        hidden("csrf", &Some(csrf.to_string())),
     )
 }
 
@@ -399,7 +545,8 @@ pub async fn authorize_get(
             None => return oauth_error("invalid_request", "unknown client_id"),
         }
     };
-    Html(consent_page(&q, &client_name)).into_response()
+    let csrf = oauth.new_csrf();
+    Html(consent_page(&q, &client_name, &csrf)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,37 +559,74 @@ pub struct AuthorizeForm {
     /// Accepted for forward compatibility; all tokens carry full scope.
     #[allow(dead_code)]
     scope: Option<String>,
+    /// Single-use CSRF token issued with the consent form.
+    csrf: Option<String>,
+    /// The local static bearer token, re-entered by the operator.
+    token: Option<String>,
 }
 
 /// POST /oauth/authorize — consent decision, redirects back with a code.
-pub async fn authorize_post(State(oauth): State<std::sync::Arc<OAuthServer>>, body: String) -> Response {
+///
+/// Defense in depth against drive-by form posts from web pages:
+/// - Origin, when present, must be the loopback origin of this server;
+/// - the consent form carries a single-use CSRF token;
+/// - approval requires re-entering the local static bearer token.
+pub async fn authorize_post(
+    State(oauth): State<std::sync::Arc<OAuthServer>>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response {
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !is_loopback_origin(origin) {
+            return oauth_error("invalid_request", "cross-origin consent is not allowed");
+        }
+    }
     let form: AuthorizeForm = match serde_urlencoded::from_bytes(body.as_bytes()) {
         Ok(f) => f,
         Err(_) => return oauth_error("invalid_request", "invalid form body"),
     };
+    let Some(csrf) = form.csrf.as_deref() else {
+        return oauth_error("invalid_request", "missing csrf token");
+    };
+    if !oauth.take_csrf(csrf) {
+        return oauth_error("invalid_request", "invalid or expired csrf token");
+    }
     let (Some(client_id), Some(redirect_uri)) = (&form.client_id, &form.redirect_uri) else {
         return oauth_error("invalid_request", "missing client_id or redirect_uri");
     };
     if form.decision.as_deref() != Some("approve") {
-        let mut url = format!("{redirect_uri}?error=access_denied");
-        if let Some(state) = &form.state {
-            url.push_str(&format!("&state={state}"));
-        }
-        return axum::response::Redirect::to(&url).into_response();
+        return redirect_with(redirect_uri, &[("error", "access_denied")], form.state.as_deref());
+    }
+    match form.token.as_deref() {
+        Some(token) if oauth.consent_token_ok(token) => {}
+        _ => return oauth_error("access_denied", "incorrect local MCP token"),
     }
     let Some(challenge) = &form.code_challenge else {
         return oauth_error("invalid_request", "missing code_challenge");
     };
     match oauth.create_code(client_id, redirect_uri, challenge) {
-        Ok(code) => {
-            let mut url = format!("{redirect_uri}?code={code}");
-            if let Some(state) = &form.state {
-                url.push_str(&format!("&state={state}"));
-            }
-            axum::response::Redirect::to(&url).into_response()
-        }
+        Ok(code) => redirect_with(redirect_uri, &[("code", &code)], form.state.as_deref()),
         Err(e) => oauth_error("invalid_request", e),
     }
+}
+
+/// True when an Origin header points at this loopback server (any port/scheme on
+/// localhost, 127.0.0.1 or [::1]).
+fn is_loopback_origin(origin: &str) -> bool {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(rest) = rest else { return false };
+    let authority = rest.split('/').next().unwrap_or("");
+    is_loopback_authority(authority)
+}
+
+fn redirect_with(uri: &str, params: &[(&str, &str)], state: Option<&str>) -> Response {
+    let mut all: Vec<(&str, &str)> = params.to_vec();
+    if let Some(state) = state {
+        all.push(("state", state));
+    }
+    axum::response::Redirect::to(&build_redirect(uri, &all)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -536,6 +720,76 @@ mod tests {
         let tokens2 = oauth.refresh(&refresh).expect("refresh exchange");
         assert!(tokens2["access_token"].as_str().is_some());
         assert!(oauth.refresh(&refresh).is_err());
+    }
+
+    #[test]
+    fn redirect_uri_rules() {
+        assert!(redirect_uri_allowed("https://chatgpt.com/cb"));
+        assert!(redirect_uri_allowed("http://localhost:8765/callback"));
+        assert!(redirect_uri_allowed("http://127.0.0.1/cb"));
+        assert!(redirect_uri_allowed("http://[::1]:9000/cb"));
+        assert!(!redirect_uri_allowed("http://evil.example.com/cb"));
+        assert!(!redirect_uri_allowed("javascript:alert(1)"));
+        assert!(!redirect_uri_allowed("ftp://localhost/x"));
+        assert!(!redirect_uri_allowed("http://localhost@evil.example.com/cb"));
+    }
+
+    #[test]
+    fn build_redirect_encodes_and_separates() {
+        assert_eq!(
+            build_redirect("https://app.example/cb", &[("code", "abc"), ("state", "x y&z")]),
+            "https://app.example/cb?code=abc&state=x%20y%26z"
+        );
+        assert_eq!(
+            build_redirect("http://localhost:1/cb?foo=bar#frag", &[("code", "abc")]),
+            "http://localhost:1/cb?foo=bar&code=abc"
+        );
+    }
+
+    #[test]
+    fn loopback_origin_rules() {
+        assert!(is_loopback_origin("http://127.0.0.1:39127"));
+        assert!(is_loopback_origin("http://localhost:39127"));
+        assert!(is_loopback_origin("https://[::1]:8443"));
+        assert!(!is_loopback_origin("https://evil.example.com"));
+        assert!(!is_loopback_origin("null"));
+    }
+
+    #[test]
+    fn revoke_all_clears_everything() {
+        let oauth = OAuthServer::load(None).expect("load");
+        let client_id = oauth.register_client(None, vec!["https://example.com/cb".into()]);
+        let code = oauth
+            .create_code(&client_id, "https://example.com/cb", "challenge")
+            .expect("code");
+        let tokens = oauth
+            .exchange_code(&code, "ignored-verifier-check-below", "https://example.com/cb")
+            .unwrap_or_else(|_| serde_json::json!({}));
+        // exchange fails (bad verifier) but that is fine; register + code existed.
+        let _ = tokens;
+        oauth.revoke_all();
+        let store = oauth.store.lock().expect("lock");
+        assert!(store.codes.is_empty());
+        assert!(store.access_tokens.is_empty());
+        assert!(store.refresh_records.is_empty());
+        drop(store);
+    }
+
+    #[test]
+    fn legacy_store_file_without_refresh_records_loads() {
+        let dir = std::env::temp_dir().join(format!("mcp-oauth-legacy-{}", random_id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("oauth.json");
+        // Old builds wrote refresh_tokens as token -> client_id; it must be
+        // ignored (revoking old refresh tokens) without breaking the load.
+        std::fs::write(
+            &path,
+            r#"{"clients":{},"codes":{},"access_tokens":{},"refresh_tokens":{"old":"cid"}}"#,
+        )
+        .expect("write");
+        let oauth = OAuthServer::load(Some(&path)).expect("legacy load");
+        assert!(oauth.refresh("old").is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
