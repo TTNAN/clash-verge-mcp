@@ -184,6 +184,10 @@
         "invalidPort": "Invalid port (1-65535)",
         "tokenCopied": "Token copied",
         "tokenRegenerated": "Token regenerated; update your MCP client config"
+      },
+      "confirmRegenerate": {
+        "title": "Confirm token regeneration",
+        "message": "This immediately invalidates the current MCP token and all OAuth tokens. Every connected MCP client must be reconfigured with the new token."
       }
     }
   },

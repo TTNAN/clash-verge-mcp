@@ -10,7 +10,7 @@ import dayjs from 'dayjs'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { Switch, switchChangeValue } from '@/components/base'
+import { BaseDialog, Switch, switchChangeValue } from '@/components/base'
 import {
   getMcpAuditTail,
   getMcpState,
@@ -34,6 +34,7 @@ const SettingMcp = ({ onError }: Props) => {
   const [state, setState] = useState<McpStateView | null>(null)
   const [audit, setAudit] = useState<McpAuditEntryView[]>([])
   const [tokenVisible, setTokenVisible] = useState(false)
+  const [confirmRegenerate, setConfirmRegenerate] = useState(false)
   const [portText, setPortText] = useState('')
 
   const refresh = useLockFn(async () => {
@@ -84,6 +85,7 @@ const SettingMcp = ({ onError }: Props) => {
   })
 
   const onRegenerateToken = useLockFn(async () => {
+    setConfirmRegenerate(false)
     try {
       const next = await regenerateMcpToken()
       setState(next)
@@ -180,7 +182,7 @@ const SettingMcp = ({ onError }: Props) => {
         <IconButton
           size="small"
           title={t('settings.sections.mcp.actions.regenerate')}
-          onClick={onRegenerateToken}
+          onClick={() => setConfirmRegenerate(true)}
         >
           <RefreshRounded fontSize="small" />
         </IconButton>
@@ -255,6 +257,20 @@ const SettingMcp = ({ onError }: Props) => {
           ))}
         </Box>
       )}
+      <BaseDialog
+        title={t('settings.sections.mcp.confirmRegenerate.title')}
+        open={confirmRegenerate}
+        okBtn={t('shared.actions.confirm')}
+        cancelBtn={t('shared.actions.cancel')}
+        contentSx={{ width: { xs: 320, sm: 420 }, userSelect: 'text' }}
+        onCancel={() => setConfirmRegenerate(false)}
+        onClose={() => setConfirmRegenerate(false)}
+        onOk={onRegenerateToken}
+      >
+        <Typography variant="body2">
+          {t('settings.sections.mcp.confirmRegenerate.message')}
+        </Typography>
+      </BaseDialog>
     </SettingList>
   )
 }

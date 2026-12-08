@@ -127,7 +127,7 @@ impl CoreApi for MihomoCoreApi {
             })
             .await?;
         tokio::time::sleep(std::time::Duration::from_secs(u64::from(seconds))).await;
-        let _ = Handle::mihomo().disconnect(ws, Some(2)).await;
+        let _ = Handle::mihomo().disconnect(ws, Some(1000)).await;
         let samples = collected.lock().map_or_default(|g| g.clone());
         let n = samples.len() as u64;
         let (sum_up, sum_down) = samples.iter().fold((0u64, 0u64), |(a, b), (u, d)| (a + u, b + d));
@@ -246,7 +246,13 @@ async fn launch(mut config: McpConfig) -> Result<clash_verge_mcp::McpServerHandl
 fn save_config(config: &McpConfig) -> Result<()> {
     let path = config_path()?;
     let raw = serde_json::to_string_pretty(config)?;
-    std::fs::write(&path, raw).with_context(|| format!("write {}", path.display()))
+    std::fs::write(&path, raw).with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// Start the MCP server in the background when enabled in mcp.json.
@@ -353,20 +359,26 @@ pub async fn apply_mcp_config(enabled: bool, port: u16) -> Result<McpStateView> 
 }
 
 /// Generate a fresh bearer token, persist it and restart the server if running.
+///
+/// Revokes all OAuth state (codes, access and refresh tokens): they were issued
+/// under the old static token and the consent gate trusts the new one only.
 pub async fn regenerate_mcp_token() -> Result<McpStateView> {
     let mut config = load_or_create_config()?;
     config.token = clash_verge_mcp::generate_token();
     save_config(&config)?;
+    if let Ok(dir) = dirs::app_home_dir() {
+        let _ = std::fs::remove_file(dir.join("oauth.json"));
+    }
 
-    let was_running = {
-        let mut guard = handle_slot().lock().await;
-        guard.take()
-    };
-    if let Some(handle) = was_running {
+    // Hold the slot lock across stop + relaunch so the server never ends up
+    // down when a concurrent enable/disable runs.
+    let mut guard = handle_slot().lock().await;
+    if let Some(handle) = guard.take() {
         handle.stop().await;
         let handle = launch(config).await?;
-        *handle_slot().lock().await = Some(handle);
+        *guard = Some(handle);
     }
+    drop(guard);
     mcp_state().await
 }
 

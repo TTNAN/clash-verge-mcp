@@ -184,6 +184,10 @@
         "invalidPort": "監聽埠無效（1-65535）",
         "tokenCopied": "權杖已複製",
         "tokenRegenerated": "權杖已重新產生，請同步更新 MCP 用戶端設定"
+      },
+      "confirmRegenerate": {
+        "title": "確認重新產生權杖",
+        "message": "這將立即使目前 MCP 權杖和所有 OAuth 權杖失效。所有已連線的 MCP 用戶端都必須使用新權杖重新設定。"
       }
     }
   },

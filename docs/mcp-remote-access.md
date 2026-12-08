@@ -77,7 +77,7 @@
 
 套餐要求：自定义 MCP 连接器仅对 Business / Enterprise / Edu 工作区开放（个人版无此功能）。
 
-本服务器内置 OAuth 2.1（动态客户端注册 + 授权码 + PKCE + 刷新令牌轮换），无需额外组件：
+本服务器内置 OAuth 2.1（动态客户端注册 + 授权码 + PKCE + 刷新令牌轮换），无需额外组件。OAuth 端点默认关闭，先在 `mcp.json` 中加入 `"oauth_enabled": true` 并重启 MCP 服务器：
 
 1. 按上文启动 cloudflared 命名隧道，把 `https://<隧道域名>` 指到 `http://127.0.0.1:39127`。
 2. ChatGPT 网页版：头像 → Settings → Apps（或 Connectors）→ Advanced / Developer → **Add custom MCP server**。
@@ -85,7 +85,7 @@
 4. ChatGPT 会自动发现 `/.well-known/oauth-authorization-server`，动态注册客户端，然后弹出本服务器的授权页 —— 粘贴应用里"设置 → MCP 服务器"中的本地令牌，点 Approve。
 5. 授权完成后连接器即挂载全部 34 个工具。令牌可随时在应用设置里重新生成，重新生成后 ChatGPT 侧重新走一次授权即可。
 
-安全要点：OAuth 访问令牌默认 1 小时过期、刷新令牌 30 天且每次使用即轮换；授权码一次性、10 分钟有效。强烈建议叠加 Cloudflare WAF IP 白名单（见上节）。
+安全要点：OAuth 访问令牌 1 小时过期、刷新令牌 30 天且每次使用即轮换；授权码一次性、10 分钟有效；授权页必须粘贴本地静态令牌才能批准，表单带一次性 CSRF 令牌并校验回环 Origin，网页无法跨站伪造授权。重新生成本地令牌会同时吊销所有 OAuth 令牌。强烈建议叠加 Cloudflare WAF IP 白名单（见上节）。
 
 ### Meta Muse（消费版 App）❌ 不支持
 

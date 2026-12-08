@@ -184,6 +184,10 @@
         "invalidPort": "端口无效（1-65535）",
         "tokenCopied": "令牌已复制",
         "tokenRegenerated": "令牌已重新生成，请同步更新 MCP 客户端配置"
+      },
+      "confirmRegenerate": {
+        "title": "确认重新生成令牌",
+        "message": "这将立即使当前 MCP 令牌和所有 OAuth 令牌失效。所有已连接的 MCP 客户端都必须使用新令牌重新配置。"
       }
     }
   },
