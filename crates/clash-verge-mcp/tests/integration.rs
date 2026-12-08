@@ -113,6 +113,12 @@ impl CoreApi for MockCore {
         Ok(())
     }
 
+    async fn sample_traffic(&self, seconds: u32) -> Result<Value> {
+        Ok(
+            json!({ "seconds": seconds, "samples": seconds, "avg_up_bps": 100, "avg_down_bps": 200, "peak_up_bps": 150, "peak_down_bps": 300 }),
+        )
+    }
+
     async fn update_geo(&self) -> Result<()> {
         Ok(())
     }

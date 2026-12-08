@@ -107,6 +107,37 @@ impl CoreApi for MihomoCoreApi {
         Ok(())
     }
 
+    async fn sample_traffic(&self, seconds: u32) -> Result<serde_json::Value> {
+        let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let sink = std::sync::Arc::clone(&collected);
+        let ws = Handle::mihomo()
+            .ws_traffic(move |text| {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+                    let up = v.get("up").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let down = v.get("down").and_then(|x| x.as_u64()).unwrap_or(0);
+                    if let Ok(mut guard) = sink.lock() {
+                        guard.push((up, down));
+                    }
+                }
+            })
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_secs(u64::from(seconds))).await;
+        let _ = Handle::mihomo().disconnect(ws, Some(2)).await;
+        let samples = collected.lock().map_or_default(|g| g.clone());
+        let n = samples.len() as u64;
+        let (sum_up, sum_down) = samples.iter().fold((0u64, 0u64), |(a, b), (u, d)| (a + u, b + d));
+        let peak_up = samples.iter().map(|s| s.0).max().unwrap_or(0);
+        let peak_down = samples.iter().map(|s| s.1).max().unwrap_or(0);
+        Ok(serde_json::json!({
+            "seconds": seconds,
+            "samples": n,
+            "avg_up_bps": sum_up.checked_div(n).unwrap_or(0),
+            "avg_down_bps": sum_down.checked_div(n).unwrap_or(0),
+            "peak_up_bps": peak_up,
+            "peak_down_bps": peak_down,
+        }))
+    }
+
     async fn update_geo(&self) -> Result<()> {
         Handle::mihomo().update_geo().await?;
         Ok(())

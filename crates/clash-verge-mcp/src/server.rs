@@ -91,6 +91,13 @@ pub struct SaveSceneRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SampleTrafficRequest {
+    /// Seconds to sample (1-30, default 3)
+    #[serde(default)]
+    pub seconds: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SceneNameRequest {
     /// Scene name from list_scenes
     pub name: String,
@@ -728,6 +735,22 @@ impl ClashVergeMcp {
                 Err(internal("save scene", e))
             }
         }
+    }
+
+    #[tool(
+        description = "Sample live core traffic for a few seconds over the websocket and return average/peak up/down rates in bytes per second."
+    )]
+    async fn sample_traffic(
+        &self,
+        Parameters(req): Parameters<SampleTrafficRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let seconds = req.seconds.unwrap_or(3).clamp(1, 30);
+        let args = json!({ "seconds": seconds }).to_string();
+        self.read("sample_traffic", &args, {
+            let core = std::sync::Arc::clone(&self.state.core);
+            async move { core.sample_traffic(seconds).await }
+        })
+        .await
     }
 
     #[tool(description = "List saved scenes with their mode and per-group selections.")]
