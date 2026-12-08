@@ -77,8 +77,7 @@ fn load_or_create_config() -> Result<McpConfig> {
     let path = config_path()?;
     if path.exists() {
         let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        let config: McpConfig =
-            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+        let config: McpConfig = serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
         return Ok(config);
     }
     let config = McpConfig::default();
