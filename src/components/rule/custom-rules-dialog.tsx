@@ -97,16 +97,22 @@ export const CustomRulesDialog = ({ open, onClose }: Props) => {
       setLoaded(true)
     } catch (err: any) {
       showNotice.error(err)
-      onClose()
+      handleClose()
     }
   })
 
   useEffect(() => {
     if (open) {
-      setLoaded(false)
       load()
     }
   }, [open, load])
+
+  const handleClose = () => {
+    setLoaded(false)
+    setPrependRules([])
+    setAppendRules([])
+    onClose()
+  }
 
   const buildRule = (): string | null => {
     const content = ruleContent.trim()
@@ -156,7 +162,7 @@ export const CustomRulesDialog = ({ open, onClose }: Props) => {
       }
       showNotice.success('shared.feedback.notifications.saved')
       refreshRules()
-      onClose()
+      handleClose()
     } catch (err: any) {
       showNotice.error(err)
     }
@@ -218,8 +224,8 @@ export const CustomRulesDialog = ({ open, onClose }: Props) => {
       okBtn={t('shared.actions.save')}
       cancelBtn={t('shared.actions.cancel')}
       onOk={handleSave}
-      onCancel={onClose}
-      onClose={onClose}
+      onCancel={handleClose}
+      onClose={handleClose}
       contentSx={{ width: 560, maxWidth: '90vw' }}
     >
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>

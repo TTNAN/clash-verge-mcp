@@ -241,6 +241,65 @@ fn err(message: impl Into<String>) -> Result<CallToolResult, McpError> {
 }
 
 /// Execute a pending destructive action against the core (or the app).
+/// Apply a named scene: set its mode and re-select its stored nodes, rolling
+/// back on any mid-failure.
+async fn execute_apply_scene(state: &SharedState, name: &str) -> Result<serde_json::Value> {
+    let core = &state.core;
+    let store = state
+        .scenes
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("scene tools are not available in this build"))?;
+    let scenes = store.load()?;
+    let scene = scenes
+        .get(name)
+        .ok_or_else(|| anyhow::anyhow!("scene not found: {name}"))?;
+    let proxies = core.proxies().await?;
+    let all = proxies.get("proxies").cloned().unwrap_or_else(|| json!({}));
+    // Fail fast: validate every group and node before changing anything.
+    for (group, node) in &scene.selections {
+        let info = &all[group];
+        anyhow::ensure!(!info.is_null(), "group no longer exists: {group}");
+        let members = info.get("all").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        anyhow::ensure!(
+            members.iter().any(|m| m.as_str() == Some(node)),
+            "node {node} is no longer in group {group}"
+        );
+    }
+    // Snapshot current mode and selections for rollback on mid-failure.
+    let prior_mode = core
+        .base_config()
+        .await
+        .ok()
+        .and_then(|c| c.get("mode").and_then(|m| m.as_str()).map(str::to_string));
+    let mut prior_selections: Vec<(String, String)> = Vec::new();
+    for group in scene.selections.keys() {
+        if let Some(current) = all[group].get("now").and_then(|v| v.as_str()) {
+            prior_selections.push((group.clone(), current.to_string()));
+        }
+    }
+    let mut steps = serde_json::Map::new();
+    if let Some(mode) = &scene.mode {
+        if let Err(e) = match &state.verge {
+            Some(verge) => verge.change_mode(mode).await,
+            None => core.patch_base_config(json!({ "mode": mode })).await,
+        } {
+            let rb = rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
+            anyhow::bail!("failed to set mode {mode}: {e:#}; {rb}");
+        }
+        steps.insert("mode".into(), json!(mode));
+    }
+    let mut restored = serde_json::Map::new();
+    for (group, node) in &scene.selections {
+        if let Err(e) = core.select_node(group, node).await {
+            let rb = rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
+            anyhow::bail!("failed to select {node} in {group}: {e:#}; {rb}");
+        }
+        restored.insert(group.clone(), json!(node));
+    }
+    steps.insert("selections_restored".into(), json!(restored));
+    Ok(json!({ "executed": PendingAction::ApplyScene(name.to_string()).describe(), "steps": steps }))
+}
+
 async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<serde_json::Value> {
     let core = &state.core;
     match action {
@@ -272,61 +331,7 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
             let outcome = verge.switch_profile(uid).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
-        PendingAction::ApplyScene(name) => {
-            let store = state
-                .scenes
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("scene tools are not available in this build"))?;
-            let scenes = store.load()?;
-            let scene = scenes
-                .get(name)
-                .ok_or_else(|| anyhow::anyhow!("scene not found: {name}"))?;
-            let proxies = core.proxies().await?;
-            let all = proxies.get("proxies").cloned().unwrap_or_else(|| json!({}));
-            // Fail fast: validate every group and node before changing anything.
-            for (group, node) in &scene.selections {
-                let info = &all[group];
-                anyhow::ensure!(!info.is_null(), "group no longer exists: {group}");
-                let members = info.get("all").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-                anyhow::ensure!(
-                    members.iter().any(|m| m.as_str() == Some(node)),
-                    "node {node} is no longer in group {group}"
-                );
-            }
-            // Snapshot current mode and selections for rollback on mid-failure.
-            let prior_mode = core
-                .base_config()
-                .await
-                .ok()
-                .and_then(|c| c.get("mode").and_then(|m| m.as_str()).map(str::to_string));
-            let mut prior_selections: Vec<(String, String)> = Vec::new();
-            for group in scene.selections.keys() {
-                if let Some(current) = all[group].get("now").and_then(|v| v.as_str()) {
-                    prior_selections.push((group.clone(), current.to_string()));
-                }
-            }
-            let mut steps = serde_json::Map::new();
-            if let Some(mode) = &scene.mode {
-                if let Err(e) = match &state.verge {
-                    Some(verge) => verge.change_mode(mode).await,
-                    None => core.patch_base_config(json!({ "mode": mode })).await,
-                } {
-                    let rb = rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
-                    anyhow::bail!("failed to set mode {mode}: {e:#}; {rb}");
-                }
-                steps.insert("mode".into(), json!(mode));
-            }
-            let mut restored = serde_json::Map::new();
-            for (group, node) in &scene.selections {
-                if let Err(e) = core.select_node(group, node).await {
-                    let rb = rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
-                    anyhow::bail!("failed to select {node} in {group}: {e:#}; {rb}");
-                }
-                restored.insert(group.clone(), json!(node));
-            }
-            steps.insert("selections_restored".into(), json!(restored));
-            Ok(json!({ "executed": action.describe(), "steps": steps }))
-        }
+        PendingAction::ApplyScene(name) => execute_apply_scene(state, name).await,
         PendingAction::RefreshProfile(uid) => {
             let verge = state
                 .verge

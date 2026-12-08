@@ -140,8 +140,7 @@ async fn main() -> Result<()> {
         .content
         .first()
         .and_then(|c| c.as_text())
-        .map(|t| t.text.clone())
-        .unwrap_or_else(|| format!("{:?}", result.content));
+        .map_or_else(|| format!("{:?}", result.content), |t| t.text.clone());
     if result.is_error == Some(true) {
         eprintln!("{text}");
         std::process::exit(1);

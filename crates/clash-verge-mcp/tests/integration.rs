@@ -186,71 +186,90 @@ impl VergeApi for MockVerge {
     }
 
     async fn set_log_level(&self, level: &str) -> Result<()> {
-        *self.log_level.lock().expect("log level lock") = level.to_string();
+        {
+            *self.log_level.lock().expect("log level lock") = level.to_string();
+        }
         Ok(())
     }
 
     async fn set_system_proxy(&self, enabled: bool) -> Result<Value> {
-        *self.system_proxy.lock().expect("sysproxy lock") = enabled;
+        {
+            *self.system_proxy.lock().expect("sysproxy lock") = enabled;
+        }
         Ok(json!({ "system_proxy": enabled }))
     }
 
     async fn set_tun_mode(&self, enabled: bool) -> Result<Value> {
-        *self.tun_mode.lock().expect("tun lock") = enabled;
+        {
+            *self.tun_mode.lock().expect("tun lock") = enabled;
+        }
         Ok(json!({ "tun_mode": enabled }))
     }
 
     async fn set_mixed_port(&self, port: u16) -> Result<Value> {
-        *self.mixed_port.lock().expect("port lock") = port;
+        {
+            *self.mixed_port.lock().expect("port lock") = port;
+        }
         Ok(json!({ "mixed_port": port }))
     }
 
     async fn import_profile(&self, url: &str, name: Option<&str>) -> Result<Value> {
         let uid = format!("sub-imported-{}", url.len());
-        self.profiles_store
-            .lock()
-            .expect("profiles lock")
-            .push((uid.clone(), name.unwrap_or(url).to_string()));
+        {
+            self.profiles_store
+                .lock()
+                .expect("profiles lock")
+                .push((uid.clone(), name.unwrap_or(url).to_string()));
+        }
         Ok(json!({ "imported": uid }))
     }
 
     async fn create_profile(&self, name: &str, content: Option<String>) -> Result<Value> {
-        let uid = format!("local-{}", self.profiles_store.lock().expect("profiles lock").len());
-        self.profiles_store
-            .lock()
-            .expect("profiles lock")
-            .push((uid.clone(), name.to_string()));
+        let uid = {
+            let mut store = self.profiles_store.lock().expect("profiles lock");
+            let uid = format!("local-{}", store.len());
+            store.push((uid.clone(), name.to_string()));
+            uid
+        };
         Ok(json!({ "created": uid, "has_content": content.is_some() }))
     }
 
     async fn delete_profile(&self, uid: &str) -> Result<Value> {
-        let mut store = self.profiles_store.lock().expect("profiles lock");
-        let before = store.len();
-        store.retain(|(id, _)| id != uid);
-        anyhow::ensure!(store.len() < before, "profile {uid} not found");
+        let removed = {
+            let mut store = self.profiles_store.lock().expect("profiles lock");
+            let before = store.len();
+            store.retain(|(id, _)| id != uid);
+            store.len() < before
+        };
+        anyhow::ensure!(removed, "profile {uid} not found");
         Ok(json!({ "deleted": uid }))
     }
 
     async fn list_custom_rules(&self) -> Result<Value> {
-        let rules = self.custom_rules.lock().expect("rules lock");
-        Ok(json!({ "prepend": rules.clone(), "append": Vec::<String>::new() }))
+        let rules = { self.custom_rules.lock().expect("rules lock").clone() };
+        Ok(json!({ "prepend": rules, "append": Vec::<String>::new() }))
     }
 
     async fn add_custom_rule(&self, rule: &str, position: &str) -> Result<Value> {
-        let mut rules = self.custom_rules.lock().expect("rules lock");
-        if position == "first" {
-            rules.insert(0, rule.to_string());
-        } else {
-            rules.push(rule.to_string());
+        {
+            let mut rules = self.custom_rules.lock().expect("rules lock");
+            if position == "first" {
+                rules.insert(0, rule.to_string());
+            } else {
+                rules.push(rule.to_string());
+            }
         }
         Ok(json!({ "added": rule, "position": position }))
     }
 
     async fn delete_custom_rule(&self, rule: &str) -> Result<Value> {
-        let mut rules = self.custom_rules.lock().expect("rules lock");
-        let before = rules.len();
-        rules.retain(|r| r != rule);
-        anyhow::ensure!(rules.len() < before, "rule not found: {rule}");
+        let removed = {
+            let mut rules = self.custom_rules.lock().expect("rules lock");
+            let before = rules.len();
+            rules.retain(|r| r != rule);
+            rules.len() < before
+        };
+        anyhow::ensure!(removed, "rule not found: {rule}");
         Ok(json!({ "deleted": rule }))
     }
 }
