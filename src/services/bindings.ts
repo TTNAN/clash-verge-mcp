@@ -665,10 +665,10 @@ export type McpStateView_Serialize = {
   port: number
   token: string
   running: boolean
-  bind_addr?: string
+  bind_addr: string | null
   tool_count: number
   tools: string[]
-  audit_path?: string
+  audit_path: string | null
 }
 
 export type NetworkInterfaceView =
