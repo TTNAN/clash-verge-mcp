@@ -64,6 +64,18 @@ pub trait CoreApi: Send + Sync + 'static {
     async fn base_config(&self) -> Result<serde_json::Value>;
     /// Patch the base config (`PATCH /configs`), e.g. `{"mode": "rule"}`.
     async fn patch_base_config(&self, patch: serde_json::Value) -> Result<()>;
+    /// Live connections (`GET /connections`).
+    async fn connections(&self) -> Result<serde_json::Value>;
+    /// All rules (`GET /rules`).
+    async fn rules(&self) -> Result<serde_json::Value>;
+    /// Rule providers (`GET /providers/rules`).
+    async fn rule_providers(&self) -> Result<serde_json::Value>;
+    /// Proxy providers (`GET /providers/proxies`).
+    async fn proxy_providers(&self) -> Result<serde_json::Value>;
+    /// Latency-test every node in a group (`GET /group/:name/delay`).
+    async fn delay_group(&self, group: &str, test_url: &str, timeout_ms: u32) -> Result<serde_json::Value>;
+    /// Select a node in a group (`PUT /proxies/:group` with `{"name": node}`).
+    async fn select_node(&self, group: &str, node: &str) -> Result<()>;
 }
 
 /// Handle to a running MCP server instance.
