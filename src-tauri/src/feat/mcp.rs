@@ -196,6 +196,13 @@ impl VergeApi for VergeAppApi {
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok(serde_json::to_value(outcome)?)
     }
+
+    async fn change_mode(&self, mode: &str) -> Result<()> {
+        // clash.rs aliases String to tristr::TriStr.
+        crate::feat::change_clash_mode(mode.to_string().into())
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+    }
 }
 
 fn config_path() -> Result<PathBuf> {
