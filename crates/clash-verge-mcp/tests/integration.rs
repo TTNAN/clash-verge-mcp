@@ -138,6 +138,14 @@ impl VergeApi for MockVerge {
         Ok(serde_json::json!({"mihomo core": []}))
     }
 
+    async fn profile_content(&self, _uid: &str) -> Result<String> {
+        Ok("proxies: []".to_string())
+    }
+
+    async fn refresh_profile(&self, uid: &str) -> Result<Value> {
+        Ok(serde_json::json!({"refreshed": uid}))
+    }
+
     async fn switch_profile(&self, uid: &str) -> Result<Value> {
         if !["sub-a", "sub-b"].contains(&uid) {
             anyhow::bail!("profile {uid} not found");

@@ -140,6 +140,14 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
             let outcome = verge.switch_profile(uid).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
+        PendingAction::RefreshProfile(uid) => {
+            let verge = state
+                .verge
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("app-level tools are not available in this build"))?;
+            let outcome = verge.refresh_profile(uid).await?;
+            Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
     }
 }
 
@@ -553,6 +561,50 @@ impl ClashVergeMcp {
         };
         self.read("get_runtime_logs", "{}", async move { verge.runtime_logs().await })
             .await
+    }
+
+    #[tool(
+        description = "Read the raw YAML content of a stored profile by uid. NOTE: contains subscription credentials."
+    )]
+    async fn get_profile_content(
+        &self,
+        Parameters(req): Parameters<SwitchProfileRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "uid": req.uid }).to_string();
+        let Some(verge) = self.state.verge.clone() else {
+            return err("app-level tools are not available in this build");
+        };
+        match verge.profile_content(req.uid.trim()).await {
+            Ok(yaml) => {
+                self.state.audit("get_profile_content", &args, "ok", None);
+                Ok(CallToolResult::success(vec![ContentBlock::text(yaml)]))
+            }
+            Err(e) => {
+                self.state
+                    .audit("get_profile_content", &args, "error", Some(&e.to_string()));
+                Err(internal("read profile content", e))
+            }
+        }
+    }
+
+    #[tool(
+        description = "Re-fetch a subscription profile from its URL by uid (updates the stored copy; re-renders if active). Network operation; returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn refresh_profile(
+        &self,
+        Parameters(req): Parameters<SwitchProfileRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "uid": req.uid }).to_string();
+        if req.uid.trim().is_empty() {
+            self.state
+                .audit("refresh_profile", &args, "rejected", Some("empty uid"));
+            return err("profile uid must not be empty");
+        }
+        if self.state.verge.is_none() {
+            return err("app-level tools are not available in this build");
+        }
+        let action = PendingAction::RefreshProfile(req.uid.trim().to_string());
+        self.gated("refresh_profile", &args, action).await
     }
 
     #[tool(
