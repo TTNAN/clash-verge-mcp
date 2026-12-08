@@ -155,7 +155,7 @@ impl VergeApi for VergeAppApi {
     }
 
     async fn switch_profile(&self, uid: &str) -> Result<serde_json::Value> {
-        let outcome = crate::cmd::profile::patch_profiles_config_by_profile_index(uid.to_string())
+        let outcome = crate::cmd::profile::patch_profiles_config_by_profile_index(uid.into())
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok(serde_json::to_value(outcome)?)
