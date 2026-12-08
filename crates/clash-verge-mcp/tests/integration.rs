@@ -129,6 +129,12 @@ struct MockVerge {
     modes: Mutex<Vec<String>>,
     /// The app-consistent mode path also updates the core's stored mode.
     core_mode: Option<Arc<Mutex<String>>>,
+    log_level: Mutex<String>,
+    system_proxy: Mutex<bool>,
+    tun_mode: Mutex<bool>,
+    mixed_port: Mutex<u16>,
+    profiles_store: Mutex<Vec<(String, String)>>,
+    custom_rules: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -177,6 +183,94 @@ impl VergeApi for MockVerge {
             *core_mode.lock().expect("core mode lock") = mode.to_string();
         }
         Ok(())
+    }
+
+    async fn set_log_level(&self, level: &str) -> Result<()> {
+        {
+            *self.log_level.lock().expect("log level lock") = level.to_string();
+        }
+        Ok(())
+    }
+
+    async fn set_system_proxy(&self, enabled: bool) -> Result<Value> {
+        {
+            *self.system_proxy.lock().expect("sysproxy lock") = enabled;
+        }
+        Ok(json!({ "system_proxy": enabled }))
+    }
+
+    async fn set_tun_mode(&self, enabled: bool) -> Result<Value> {
+        {
+            *self.tun_mode.lock().expect("tun lock") = enabled;
+        }
+        Ok(json!({ "tun_mode": enabled }))
+    }
+
+    async fn set_mixed_port(&self, port: u16) -> Result<Value> {
+        {
+            *self.mixed_port.lock().expect("port lock") = port;
+        }
+        Ok(json!({ "mixed_port": port }))
+    }
+
+    async fn import_profile(&self, url: &str, name: Option<&str>) -> Result<Value> {
+        let uid = format!("sub-imported-{}", url.len());
+        {
+            self.profiles_store
+                .lock()
+                .expect("profiles lock")
+                .push((uid.clone(), name.unwrap_or(url).to_string()));
+        }
+        Ok(json!({ "imported": uid }))
+    }
+
+    async fn create_profile(&self, name: &str, content: Option<String>) -> Result<Value> {
+        let uid = {
+            let mut store = self.profiles_store.lock().expect("profiles lock");
+            let uid = format!("local-{}", store.len());
+            store.push((uid.clone(), name.to_string()));
+            uid
+        };
+        Ok(json!({ "created": uid, "has_content": content.is_some() }))
+    }
+
+    async fn delete_profile(&self, uid: &str) -> Result<Value> {
+        let removed = {
+            let mut store = self.profiles_store.lock().expect("profiles lock");
+            let before = store.len();
+            store.retain(|(id, _)| id != uid);
+            store.len() < before
+        };
+        anyhow::ensure!(removed, "profile {uid} not found");
+        Ok(json!({ "deleted": uid }))
+    }
+
+    async fn list_custom_rules(&self) -> Result<Value> {
+        let rules = { self.custom_rules.lock().expect("rules lock").clone() };
+        Ok(json!({ "prepend": rules, "append": Vec::<String>::new() }))
+    }
+
+    async fn add_custom_rule(&self, rule: &str, position: &str) -> Result<Value> {
+        {
+            let mut rules = self.custom_rules.lock().expect("rules lock");
+            if position == "first" {
+                rules.insert(0, rule.to_string());
+            } else {
+                rules.push(rule.to_string());
+            }
+        }
+        Ok(json!({ "added": rule, "position": position }))
+    }
+
+    async fn delete_custom_rule(&self, rule: &str) -> Result<Value> {
+        let removed = {
+            let mut rules = self.custom_rules.lock().expect("rules lock");
+            let before = rules.len();
+            rules.retain(|r| r != rule);
+            rules.len() < before
+        };
+        anyhow::ensure!(removed, "rule not found: {rule}");
+        Ok(json!({ "deleted": rule }))
     }
 }
 
@@ -400,6 +494,15 @@ async fn confirmation_gate_executes_once_and_rolls_back_unhealthy_writes() {
             current: Mutex::new("sub-a".to_string()),
             modes: Mutex::new(Vec::new()),
             core_mode: None,
+            log_level: Mutex::new("info".to_string()),
+            system_proxy: Mutex::new(false),
+            tun_mode: Mutex::new(false),
+            mixed_port: Mutex::new(7897),
+            profiles_store: Mutex::new(vec![
+                ("sub-a".to_string(), "Airport A".to_string()),
+                ("sub-b".to_string(), "Airport B".to_string()),
+            ]),
+            custom_rules: Mutex::new(Vec::new()),
         })),
         mock_config("secret"),
         Some(&audit_path),
@@ -914,6 +1017,15 @@ async fn switch_mode_uses_app_consistent_path() {
         current: Mutex::new("sub-a".to_string()),
         modes: Mutex::new(Vec::new()),
         core_mode: Some(Arc::clone(&core.mode)),
+        log_level: Mutex::new("info".to_string()),
+        system_proxy: Mutex::new(false),
+        tun_mode: Mutex::new(false),
+        mixed_port: Mutex::new(7897),
+        profiles_store: Mutex::new(vec![
+            ("sub-a".to_string(), "Airport A".to_string()),
+            ("sub-b".to_string(), "Airport B".to_string()),
+        ]),
+        custom_rules: Mutex::new(Vec::new()),
     });
     let server = start(core, Some(verge.clone()), mock_config("secret"), None)
         .await
@@ -964,6 +1076,15 @@ async fn switch_mode_rolls_back_via_app_when_core_unhealthy() {
         current: Mutex::new("sub-a".to_string()),
         modes: Mutex::new(Vec::new()),
         core_mode: Some(Arc::clone(&core.mode)),
+        log_level: Mutex::new("info".to_string()),
+        system_proxy: Mutex::new(false),
+        tun_mode: Mutex::new(false),
+        mixed_port: Mutex::new(7897),
+        profiles_store: Mutex::new(vec![
+            ("sub-a".to_string(), "Airport A".to_string()),
+            ("sub-b".to_string(), "Airport B".to_string()),
+        ]),
+        custom_rules: Mutex::new(Vec::new()),
     });
     let server = start(core, Some(verge.clone()), mock_config("secret"), None)
         .await
@@ -1026,5 +1147,196 @@ async fn register_rejects_dangerous_redirect_uris() {
             ok.status()
         );
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn verge_write_tools_roundtrip() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let core = Arc::new(MockCore::default());
+    let verge = Arc::new(MockVerge {
+        current: Mutex::new("sub-a".to_string()),
+        modes: Mutex::new(Vec::new()),
+        core_mode: None,
+        log_level: Mutex::new("info".to_string()),
+        system_proxy: Mutex::new(false),
+        tun_mode: Mutex::new(false),
+        mixed_port: Mutex::new(7897),
+        profiles_store: Mutex::new(vec![
+            ("sub-a".to_string(), "Airport A".to_string()),
+            ("sub-b".to_string(), "Airport B".to_string()),
+        ]),
+        custom_rules: Mutex::new(Vec::new()),
+    });
+    let server = start(core, Some(verge.clone()), mock_config("secret"), None)
+        .await
+        .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    async fn call(
+        client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+        name: &'static str,
+        args: Value,
+    ) -> rmcp::model::CallToolResult {
+        client
+            .call_tool(CallToolRequestParams::new(name).with_arguments(args.as_object().expect("object").clone()))
+            .await
+            .expect("tool call failed")
+    }
+
+    fn text_of(result: &rmcp::model::CallToolResult) -> String {
+        result
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    }
+
+    fn token_of(result: &rmcp::model::CallToolResult) -> String {
+        let payload: Value = serde_json::from_str(&text_of(result)).expect("json payload");
+        payload["token"].as_str().expect("token in payload").to_string()
+    }
+
+    // Log level: direct write, persists through the app path.
+    let bad = call(&client, "set_log_level", json!({ "level": "chatty" })).await;
+    assert_eq!(bad.is_error, Some(true), "invalid level must be rejected");
+    let good = call(&client, "set_log_level", json!({ "level": "debug" })).await;
+    assert_eq!(good.is_error, Some(false), "set_log_level failed: {:?}", good.content);
+    assert_eq!(*verge.log_level.lock().expect("log level"), "debug");
+
+    // System proxy: gated, executes only after confirm.
+    let pending = call(&client, "set_system_proxy", json!({ "enabled": true })).await;
+    assert_eq!(pending.is_error, Some(false));
+    assert!(text_of(&pending).contains("confirmation_required"));
+    assert!(
+        !*verge.system_proxy.lock().expect("sysproxy"),
+        "must not execute before confirm"
+    );
+    let token = token_of(&pending);
+    let confirmed = call(&client, "confirm_action", json!({ "token": token })).await;
+    assert_eq!(
+        confirmed.is_error,
+        Some(false),
+        "confirm failed: {:?}",
+        confirmed.content
+    );
+    assert!(*verge.system_proxy.lock().expect("sysproxy"));
+
+    // TUN + mixed port: same gated path.
+    let pending = call(&client, "set_tun_mode", json!({ "enabled": true })).await;
+    let token = token_of(&pending);
+    call(&client, "confirm_action", json!({ "token": token })).await;
+    assert!(*verge.tun_mode.lock().expect("tun"));
+    let pending = call(&client, "set_mixed_port", json!({ "port": 7890 })).await;
+    let token = token_of(&pending);
+    call(&client, "confirm_action", json!({ "token": token })).await;
+    assert_eq!(*verge.mixed_port.lock().expect("port"), 7890);
+
+    // Profile management: import URL validation, create, delete.
+    let bad = call(&client, "import_profile", json!({ "url": "ftp://nope" })).await;
+    assert_eq!(bad.is_error, Some(true), "non-http url must be rejected");
+    let pending = call(
+        &client,
+        "import_profile",
+        json!({ "url": "https://example.com/sub", "name": "New Sub" }),
+    )
+    .await;
+    let token = token_of(&pending);
+    let confirmed = call(&client, "confirm_action", json!({ "token": token })).await;
+    assert_eq!(
+        confirmed.is_error,
+        Some(false),
+        "import failed: {:?}",
+        confirmed.content
+    );
+
+    let pending = call(
+        &client,
+        "create_profile",
+        json!({ "name": "Local", "content": "proxies: []" }),
+    )
+    .await;
+    let token = token_of(&pending);
+    let confirmed = call(&client, "confirm_action", json!({ "token": token })).await;
+    assert_eq!(
+        confirmed.is_error,
+        Some(false),
+        "create failed: {:?}",
+        confirmed.content
+    );
+
+    let pending = call(&client, "delete_profile", json!({ "uid": "sub-b" })).await;
+    let token = token_of(&pending);
+    let confirmed = call(&client, "confirm_action", json!({ "token": token })).await;
+    assert_eq!(
+        confirmed.is_error,
+        Some(false),
+        "delete failed: {:?}",
+        confirmed.content
+    );
+    assert!(
+        !verge
+            .profiles_store
+            .lock()
+            .expect("profiles")
+            .iter()
+            .any(|(id, _)| id == "sub-b"),
+        "sub-b must be deleted"
+    );
+
+    // Custom rules: validation, add, list, delete.
+    let bad = call(&client, "add_custom_rule", json!({ "rule": "NOTAREALTYPE,x,y" })).await;
+    assert_eq!(bad.is_error, Some(true), "unknown rule type must be rejected");
+    let bad = call(&client, "add_custom_rule", json!({ "rule": "DOMAIN-SUFFIX" })).await;
+    assert_eq!(bad.is_error, Some(true), "rule without a value must be rejected");
+
+    let pending = call(
+        &client,
+        "add_custom_rule",
+        json!({ "rule": "DOMAIN-SUFFIX,example.com,DIRECT", "position": "first" }),
+    )
+    .await;
+    let token = token_of(&pending);
+    let confirmed = call(&client, "confirm_action", json!({ "token": token })).await;
+    assert_eq!(
+        confirmed.is_error,
+        Some(false),
+        "add rule failed: {:?}",
+        confirmed.content
+    );
+
+    let listed = call(&client, "list_custom_rules", json!({})).await;
+    assert_eq!(listed.is_error, Some(false));
+    assert!(
+        text_of(&listed).contains("DOMAIN-SUFFIX,example.com,DIRECT"),
+        "list must show the new rule: {:?}",
+        listed.content
+    );
+
+    let pending = call(
+        &client,
+        "delete_custom_rule",
+        json!({ "rule": "DOMAIN-SUFFIX,example.com,DIRECT" }),
+    )
+    .await;
+    let token = token_of(&pending);
+    let confirmed = call(&client, "confirm_action", json!({ "token": token })).await;
+    assert_eq!(
+        confirmed.is_error,
+        Some(false),
+        "delete rule failed: {:?}",
+        confirmed.content
+    );
+    assert!(verge.custom_rules.lock().expect("rules").is_empty());
+
     server.stop().await;
 }

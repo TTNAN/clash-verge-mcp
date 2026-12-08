@@ -61,6 +61,16 @@ pub const TOOL_NAMES: &[&str] = &[
     "apply_scene",
     "sample_traffic",
     "switch_profile",
+    "set_log_level",
+    "set_system_proxy",
+    "set_tun_mode",
+    "set_mixed_port",
+    "import_profile",
+    "create_profile",
+    "delete_profile",
+    "list_custom_rules",
+    "add_custom_rule",
+    "delete_custom_rule",
     "confirm_action",
     "cancel_action",
 ];
@@ -183,6 +193,27 @@ pub trait VergeApi: Send + Sync + 'static {
     /// Change the outbound mode the app-consistent way: patch the core,
     /// persist the mode to the clash config, and notify the frontend/tray.
     async fn change_mode(&self, mode: &str) -> Result<()>;
+    /// Change the core log level the app-consistent way: patch the core and
+    /// persist the level to the clash config (survives restarts).
+    async fn set_log_level(&self, level: &str) -> Result<()>;
+    /// Enable/disable the OS system proxy (app settings path, persisted).
+    async fn set_system_proxy(&self, enabled: bool) -> Result<serde_json::Value>;
+    /// Enable/disable TUN mode (app settings path, persisted; reconciles service).
+    async fn set_tun_mode(&self, enabled: bool) -> Result<serde_json::Value>;
+    /// Change the mixed proxy port (app settings path, persisted; restarts core).
+    async fn set_mixed_port(&self, port: u16) -> Result<serde_json::Value>;
+    /// Import a subscription from a URL (same path as the GUI import).
+    async fn import_profile(&self, url: &str, name: Option<&str>) -> Result<serde_json::Value>;
+    /// Create a local profile from inline YAML content (same path as the GUI).
+    async fn create_profile(&self, name: &str, content: Option<String>) -> Result<serde_json::Value>;
+    /// Delete a profile by uid (same path as the GUI delete).
+    async fn delete_profile(&self, uid: &str) -> Result<serde_json::Value>;
+    /// List custom rules from the global Merge profile (prepend/append).
+    async fn list_custom_rules(&self) -> Result<serde_json::Value>;
+    /// Add a custom rule to the global Merge profile and apply it.
+    async fn add_custom_rule(&self, rule: &str, position: &str) -> Result<serde_json::Value>;
+    /// Delete a custom rule from the global Merge profile and apply it.
+    async fn delete_custom_rule(&self, rule: &str) -> Result<serde_json::Value>;
 }
 
 /// Handle to a running MCP server instance.

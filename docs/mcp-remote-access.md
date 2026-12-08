@@ -71,7 +71,7 @@
 1. Settings → Connectors → Add custom connector。
 2. URL 填 `https://<隧道域名>/mcp`。
 3. 登录方式选 **API key / 请求头**：header 名 `Authorization`，值 `Bearer <令牌>`（在应用的"设置 → MCP 服务器"里复制）。
-4. 保存后点 Connect 即可使用 34 个工具。
+4. 保存后点 Connect 即可使用 44 个工具。
 
 ### ChatGPT ✅ 支持（OAuth 2.1）
 
@@ -83,7 +83,7 @@
 2. ChatGPT 网页版：头像 → Settings → Apps（或 Connectors）→ Advanced / Developer → **Add custom MCP server**。
 3. URL 填 `https://<隧道域名>/mcp`，认证方式选 **OAuth**。
 4. ChatGPT 会自动发现 `/.well-known/oauth-authorization-server`，动态注册客户端，然后弹出本服务器的授权页 —— 粘贴应用里"设置 → MCP 服务器"中的本地令牌，点 Approve。
-5. 授权完成后连接器即挂载全部 34 个工具。令牌可随时在应用设置里重新生成，重新生成后 ChatGPT 侧重新走一次授权即可。
+5. 授权完成后连接器即挂载全部 44 个工具。令牌可随时在应用设置里重新生成，重新生成后 ChatGPT 侧重新走一次授权即可。
 
 安全要点：OAuth 访问令牌 1 小时过期、刷新令牌 30 天且每次使用即轮换；授权码一次性、10 分钟有效；授权页必须粘贴本地静态令牌才能批准，表单带一次性 CSRF 令牌并校验回环 Origin，网页无法跨站伪造授权。重新生成本地令牌会同时吊销所有 OAuth 令牌。强烈建议叠加 Cloudflare WAF IP 白名单（见上节）。
 
@@ -94,3 +94,35 @@
 ## 本地客户端（无需隧道）
 
 Cursor、Cherry Studio、Cline、Claude Desktop（经 mcp-remote）、Gemini CLI、Antigravity、OpenAI Codex、Muse Code、DeepSeek Harness 等本地客户端直接连接 `http://127.0.0.1:39127/mcp`，配置示例见发布说明或向你的 AI 助手索取。
+
+## 命令行工具（clash-verge-cli）
+
+不想配 AI 客户端时，可以用随发布附带的独立命令行工具直接调用 MCP 服务（应用需在运行且已启用 MCP）：
+
+```bash
+# 列出全部工具
+clash-verge-cli --config <应用配置目录>/mcp.json tools
+
+# 查询模式 / 切换模式
+clash-verge-cli --config <应用配置目录>/mcp.json get_mode
+clash-verge-cli --config <应用配置目录>/mcp.json switch_mode '{"mode": "global"}'
+
+# 修改内核日志级别（立即生效并持久化）
+clash-verge-cli --config <应用配置目录>/mcp.json set_log_level '{"level": "debug"}'
+
+# 自定义规则（写入全局 Merge 配置，自动校验并应用）
+clash-verge-cli --config <应用配置目录>/mcp.json list_custom_rules
+clash-verge-cli --config <应用配置目录>/mcp.json add_custom_rule '{"rule": "DOMAIN-SUFFIX,example.com,DIRECT", "position": "first"}'
+
+# 系统代理 / TUN / 端口（返回确认令牌，再执行 confirm_action）
+clash-verge-cli --config <应用配置目录>/mcp.json set_system_proxy '{"enabled": true}'
+clash-verge-cli --config <应用配置目录>/mcp.json confirm_action '{"token": "<上一步返回的 token>"}'
+```
+
+## 工具一览
+
+读：get_version、get_proxies、get_mode、get_base_config、get_connections、get_rules、get_rule_providers、get_proxy_providers、test_group_delay、sample_traffic、list_profiles、get_verge_config、get_runtime_yaml、get_runtime_logs、get_profile_content、list_scenes、list_custom_rules。
+
+写（直接生效）：select_node、switch_mode、set_log_level、save_scene、delete_scene、update_proxy_provider、healthcheck_proxy_provider、update_rule_provider、update_geo。
+
+写（需 confirm_action 二次确认）：close_all_connections、close_connection、flush_fakeip_cache、flush_dns_cache、restart_core、switch_profile、refresh_profile、apply_scene、set_system_proxy、set_tun_mode、set_mixed_port、import_profile、create_profile、delete_profile、add_custom_rule、delete_custom_rule。

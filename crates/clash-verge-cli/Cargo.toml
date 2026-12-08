@@ -1,0 +1,23 @@
+[package]
+name = "clash-verge-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Standalone command-line client for the Clash Verge Rev embedded MCP server: query and control a running Clash Verge instance from scripts and terminals"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "clash-verge-cli"
+path = "src/main.rs"
+
+[dependencies]
+clash-verge-mcp = { path = "../clash-verge-mcp" }
+rmcp = { version = "3.12", features = ["client", "transport-streamable-http-client-reqwest"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+reqwest = { version = "0.13.2", default-features = false, features = ["json"] }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+
+[lints]
+workspace = true

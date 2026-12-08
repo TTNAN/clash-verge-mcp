@@ -121,6 +121,61 @@ pub async fn change_clash_mode(mode: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Change the core log level the app-consistent way: patch the running core,
+/// then persist to the clash config draft (survives restarts). A persist
+/// failure rolls the core back to the previous level: core and on-disk config
+/// must never drift apart.
+pub async fn change_clash_log_level(level: String) -> Result<(), String> {
+    let mut mapping = Mapping::new();
+    mapping.insert(Value::from("log-level"), Value::from(level.as_str()));
+    let json_value = serde_json::json!({
+        "log-level": level
+    });
+
+    // Snapshot the live level for rollback before touching anything.
+    let old_level = handle::Handle::mihomo()
+        .get_base_config()
+        .await
+        .ok()
+        .map(|c| c.log_level.to_string())
+        .filter(|l| !l.is_empty() && l.as_str() != level.as_str());
+
+    if let Err(err) = handle::Handle::mihomo().patch_base_config(&json_value).await {
+        logging!(error, Type::Core, "change clash log level failed: {err}");
+        return Err(err.to_string().into());
+    }
+
+    let clash = Config::clash().await;
+    let save_result = {
+        let _config_write = Config::lock_config_write().await;
+        clash.edit_draft(|d| d.patch_config(&mapping));
+        clash.apply();
+        clash.data_arc().save_config().await
+    };
+    if let Err(err) = save_result {
+        logging!(
+            error,
+            Type::Core,
+            "persist clash log level failed: {err:#}; rolling back core level"
+        );
+        let rollback = match &old_level {
+            Some(old) => match handle::Handle::mihomo()
+                .patch_base_config(&serde_json::json!({ "log-level": old }))
+                .await
+            {
+                Ok(()) => format!("core restored to {}", old.as_str()),
+                Err(e) => format!("core rollback FAILED: {e}"),
+            },
+            None => "core rollback skipped (previous level unknown)".to_string(),
+        };
+        logging!(error, Type::Core, "log level change aborted: {rollback}");
+        return Err(format!("failed to persist log level (disk unchanged): {err:#}; {rollback}").into());
+    }
+
+    announce(Refresh::Clash);
+    Ok(())
+}
+
 /// Test delay to a URL through proxy.
 /// HTTPS: measures TLS handshake time. HTTP: measures HEAD round-trip time.
 #[tracing::instrument(skip_all, level = "trace", fields(url = %url))]

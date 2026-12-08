@@ -12,7 +12,7 @@ use std::{
 use tokio::sync::Mutex;
 
 use anyhow::{Context as _, Result};
-use clash_verge_logging::{Type, logging};
+use clash_verge_logging::{Type, logging, logging_error};
 use clash_verge_mcp::{CoreApi, McpConfig, VergeApi};
 
 use crate::{config::Config, core::handle::Handle, process::AsyncHandler, utils::dirs};
@@ -202,6 +202,120 @@ impl VergeApi for VergeAppApi {
         crate::feat::change_clash_mode(mode.to_string().into())
             .await
             .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn set_log_level(&self, level: &str) -> Result<()> {
+        crate::feat::change_clash_log_level(level.to_string().into())
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn set_system_proxy(&self, enabled: bool) -> Result<serde_json::Value> {
+        let patch = crate::config::IVerge {
+            enable_system_proxy: Some(enabled),
+            ..Default::default()
+        };
+        crate::feat::patch_verge(&patch, false).await?;
+        Ok(serde_json::json!({ "system_proxy": enabled, "persisted": true }))
+    }
+
+    async fn set_tun_mode(&self, enabled: bool) -> Result<serde_json::Value> {
+        let patch = crate::config::IVerge {
+            enable_tun_mode: Some(enabled),
+            ..Default::default()
+        };
+        crate::feat::patch_verge(&patch, false).await?;
+        Ok(serde_json::json!({ "tun_mode": enabled, "persisted": true }))
+    }
+
+    async fn set_mixed_port(&self, port: u16) -> Result<serde_json::Value> {
+        let patch = crate::config::IVerge {
+            verge_mixed_port: Some(port),
+            ..Default::default()
+        };
+        crate::feat::patch_verge(&patch, false).await?;
+        Ok(serde_json::json!({ "mixed_port": port, "persisted": true }))
+    }
+
+    async fn import_profile(&self, url: &str, name: Option<&str>) -> Result<serde_json::Value> {
+        let name_tri = name.map(tristr::alias::String::from);
+        let item = &mut crate::config::build_remote_profile(url, name_tri.as_ref(), None, None).await?;
+        crate::config::profiles::append_profile(item).await?;
+        crate::config::profiles::save_committed_profiles().await?;
+        logging_error!(Type::Timer, crate::core::timer::Timer::global().refresh().await);
+        if let Some(uid) = &item.uid {
+            Handle::notify_profile_changed(uid);
+        }
+        Ok(serde_json::json!({
+            "imported": item.uid.as_deref().unwrap_or_default(),
+            "name": item.name.as_deref().unwrap_or_default(),
+        }))
+    }
+
+    async fn create_profile(&self, name: &str, content: Option<String>) -> Result<serde_json::Value> {
+        let item = crate::cmd::profile::ProfileCreate {
+            name: Some(name.to_string().into()),
+            ..Default::default()
+        };
+        crate::cmd::profile::create_profile(item, content)
+            .await
+            .map_err(|e| anyhow::anyhow!(format!("{e:?}")))?;
+        Ok(serde_json::json!({ "created": name }))
+    }
+
+    async fn delete_profile(&self, uid: &str) -> Result<serde_json::Value> {
+        crate::cmd::profile::delete_profile(uid.to_string())
+            .await
+            .map_err(|e| anyhow::anyhow!(format!("{e:?}")))?;
+        Ok(serde_json::json!({ "deleted": uid }))
+    }
+
+    async fn list_custom_rules(&self) -> Result<serde_json::Value> {
+        let mapping = read_merge_mapping().await?;
+        Ok(serde_json::json!({
+            "prepend": merge_rule_list(&mapping, "prepend-rules"),
+            "append": merge_rule_list(&mapping, "append-rules"),
+            "source": "global Merge profile",
+        }))
+    }
+
+    async fn add_custom_rule(&self, rule: &str, position: &str) -> Result<serde_json::Value> {
+        let mut mapping = read_merge_mapping().await?;
+        let key = if position == "last" {
+            "append-rules"
+        } else {
+            "prepend-rules"
+        };
+        let mut rules = merge_rule_list(&mapping, key);
+        if rules.iter().any(|r| r == rule) {
+            return Ok(serde_json::json!({ "added": false, "reason": "rule already exists", "rules": rules }));
+        }
+        if position == "last" {
+            rules.push(rule.to_string());
+        } else {
+            rules.insert(0, rule.to_string());
+        }
+        write_merge_rules(&mut mapping, key, rules).await
+    }
+
+    async fn delete_custom_rule(&self, rule: &str) -> Result<serde_json::Value> {
+        let mut mapping = read_merge_mapping().await?;
+        let mut removed = false;
+        for key in ["prepend-rules", "append-rules"] {
+            let mut rules = merge_rule_list(&mapping, key);
+            let before = rules.len();
+            rules.retain(|r| r != rule);
+            if rules.len() < before {
+                removed = true;
+                write_merge_rules(&mut mapping, key, rules).await?;
+                // Re-read for the second list so both edits apply sequentially.
+                mapping = read_merge_mapping().await?;
+            }
+        }
+        if !removed {
+            anyhow::bail!("rule not found in custom rules: {rule}");
+        }
+        Ok(serde_json::json!({ "deleted": rule }))
     }
 }
 
@@ -434,4 +548,53 @@ pub fn mcp_audit_tail(lines: usize) -> Vec<McpAuditEntryView> {
         .collect();
     entries.reverse();
     entries
+}
+
+/// Uid of the global Merge profile that custom rules live in.
+const MERGE_UID: &str = "Merge";
+
+/// Read the global Merge profile as a YAML mapping (empty mapping when unset).
+async fn read_merge_mapping() -> Result<serde_yaml_ng::Mapping> {
+    let content = crate::cmd::profile::read_profile_file(MERGE_UID.into())
+        .await
+        .map_err(|e| anyhow::anyhow!(format!("{e:?}")))?;
+    if content.trim().is_empty() {
+        return Ok(serde_yaml_ng::Mapping::new());
+    }
+    let value: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&content).context("parse the global Merge profile as YAML")?;
+    Ok(value.as_mapping().cloned().unwrap_or_default())
+}
+
+fn merge_rule_list(mapping: &serde_yaml_ng::Mapping, key: &str) -> Vec<std::string::String> {
+    mapping
+        .get(serde_yaml_ng::Value::from(key))
+        .and_then(|v| v.as_sequence())
+        .map_or_else(Vec::new, |seq| {
+            seq.iter()
+                .filter_map(|v| v.as_str().map(std::string::String::from))
+                .collect()
+        })
+}
+
+/// Replace one rule list in the Merge mapping and persist it through the same
+/// save pipeline the GUI editor uses: validate, apply to the running core, and
+/// restore the previous file on any failure.
+async fn write_merge_rules(
+    mapping: &mut serde_yaml_ng::Mapping,
+    key: &str,
+    rules: Vec<std::string::String>,
+) -> Result<serde_json::Value> {
+    mapping.insert(
+        serde_yaml_ng::Value::from(key),
+        serde_yaml_ng::Value::Sequence(rules.into_iter().map(serde_yaml_ng::Value::from).collect()),
+    );
+    let yaml = serde_yaml_ng::to_string(mapping).context("serialize the Merge profile")?;
+    let outcome = crate::cmd::save_profile::save_profile_file(MERGE_UID.into(), Some(yaml))
+        .await
+        .map_err(|e| anyhow::anyhow!(format!("{e:?}")))?;
+    if !outcome.is_valid() {
+        anyhow::bail!("core rejected the updated rules and the file was rolled back: {outcome}");
+    }
+    Ok(serde_json::json!({ "applied": true, "persisted": true }))
 }

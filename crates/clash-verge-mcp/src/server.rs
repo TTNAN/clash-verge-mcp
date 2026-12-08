@@ -20,6 +20,61 @@ use crate::{AuditLog, ConfirmationStore, CoreApi, PendingAction, VergeApi};
 
 const VALID_MODES: [&str; 3] = ["rule", "global", "direct"];
 
+/// Mihomo rule types accepted by add_custom_rule (validated before touching disk).
+const VALID_RULE_TYPES: [&str; 30] = [
+    "DOMAIN",
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "DOMAIN-REGEX",
+    "GEOSITE",
+    "GEOIP",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "IP-SUFFIX",
+    "IP-ASN",
+    "SRC-IP-CIDR",
+    "SRC-IP-SUFFIX",
+    "SRC-PORT",
+    "DST-PORT",
+    "PROCESS-NAME",
+    "PROCESS-NAME-REGEX",
+    "PROCESS-PATH",
+    "PROCESS-PATH-REGEX",
+    "UID",
+    "NETWORK",
+    "DSCP",
+    "RULE-SET",
+    "AND",
+    "OR",
+    "NOT",
+    "SUB-RULES",
+    "IN-TYPE",
+    "IN-NAME",
+    "IN-USER",
+    "MATCH",
+];
+
+/// Shape-check one rule line: TYPE,value[,policy][,no-resolve]. MATCH needs no value.
+fn validate_rule(rule: &str) -> Result<(), &'static str> {
+    let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
+    let Some(kind) = parts.first() else {
+        return Err("rule must not be empty");
+    };
+    if kind.is_empty() {
+        return Err("rule must not be empty");
+    }
+    if !VALID_RULE_TYPES.contains(&kind.to_ascii_uppercase().as_str()) {
+        return Err("unknown rule type (expected e.g. DOMAIN, DOMAIN-SUFFIX, GEOIP, MATCH)");
+    }
+    if kind.eq_ignore_ascii_case("MATCH") {
+        return Ok(());
+    }
+    if parts.len() < 2 || parts[1].is_empty() {
+        return Err("rule needs a value after the type, e.g. DOMAIN-SUFFIX,example.com,DIRECT");
+    }
+    Ok(())
+}
+
 /// State shared by every MCP session on this server.
 pub struct SharedState {
     pub core: Arc<dyn CoreApi>,
@@ -112,6 +167,57 @@ pub struct ConfirmRequest {
     pub token: String,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SetLogLevelRequest {
+    /// Core log level: silent | error | warning | info | debug
+    pub level: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ToggleRequest {
+    /// true to enable, false to disable
+    pub enabled: bool,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SetMixedPortRequest {
+    /// Mixed (HTTP+SOCKS) proxy port
+    pub port: u16,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ImportProfileRequest {
+    /// Subscription URL to import (http/https)
+    pub url: String,
+    /// Optional display name; falls back to the subscription's own name
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CreateProfileRequest {
+    /// Display name of the new local profile
+    pub name: String,
+    /// Optional initial YAML content; a minimal template is used when omitted
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CustomRuleRequest {
+    /// One clash rule line, e.g. "DOMAIN-SUFFIX,example.com,DIRECT"
+    pub rule: String,
+    /// Where to add it: "first" (highest priority) or "last" (just before MATCH). Default: "first"
+    #[serde(default)]
+    pub position: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct DeleteCustomRuleRequest {
+    /// Exact rule line to remove, e.g. "DOMAIN-SUFFIX,example.com,DIRECT"
+    pub rule: String,
+}
+
 #[derive(Clone)]
 pub struct ClashVergeMcp {
     state: Arc<SharedState>,
@@ -135,6 +241,65 @@ fn err(message: impl Into<String>) -> Result<CallToolResult, McpError> {
 }
 
 /// Execute a pending destructive action against the core (or the app).
+/// Apply a named scene: set its mode and re-select its stored nodes, rolling
+/// back on any mid-failure.
+async fn execute_apply_scene(state: &SharedState, name: &str) -> Result<serde_json::Value> {
+    let core = &state.core;
+    let store = state
+        .scenes
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("scene tools are not available in this build"))?;
+    let scenes = store.load()?;
+    let scene = scenes
+        .get(name)
+        .ok_or_else(|| anyhow::anyhow!("scene not found: {name}"))?;
+    let proxies = core.proxies().await?;
+    let all = proxies.get("proxies").cloned().unwrap_or_else(|| json!({}));
+    // Fail fast: validate every group and node before changing anything.
+    for (group, node) in &scene.selections {
+        let info = &all[group];
+        anyhow::ensure!(!info.is_null(), "group no longer exists: {group}");
+        let members = info.get("all").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        anyhow::ensure!(
+            members.iter().any(|m| m.as_str() == Some(node)),
+            "node {node} is no longer in group {group}"
+        );
+    }
+    // Snapshot current mode and selections for rollback on mid-failure.
+    let prior_mode = core
+        .base_config()
+        .await
+        .ok()
+        .and_then(|c| c.get("mode").and_then(|m| m.as_str()).map(str::to_string));
+    let mut prior_selections: Vec<(String, String)> = Vec::new();
+    for group in scene.selections.keys() {
+        if let Some(current) = all[group].get("now").and_then(|v| v.as_str()) {
+            prior_selections.push((group.clone(), current.to_string()));
+        }
+    }
+    let mut steps = serde_json::Map::new();
+    if let Some(mode) = &scene.mode {
+        if let Err(e) = match &state.verge {
+            Some(verge) => verge.change_mode(mode).await,
+            None => core.patch_base_config(json!({ "mode": mode })).await,
+        } {
+            let rb = rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
+            anyhow::bail!("failed to set mode {mode}: {e:#}; {rb}");
+        }
+        steps.insert("mode".into(), json!(mode));
+    }
+    let mut restored = serde_json::Map::new();
+    for (group, node) in &scene.selections {
+        if let Err(e) = core.select_node(group, node).await {
+            let rb = rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
+            anyhow::bail!("failed to select {node} in {group}: {e:#}; {rb}");
+        }
+        restored.insert(group.clone(), json!(node));
+    }
+    steps.insert("selections_restored".into(), json!(restored));
+    Ok(json!({ "executed": PendingAction::ApplyScene(name.to_string()).describe(), "steps": steps }))
+}
+
 async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<serde_json::Value> {
     let core = &state.core;
     match action {
@@ -166,61 +331,7 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
             let outcome = verge.switch_profile(uid).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
-        PendingAction::ApplyScene(name) => {
-            let store = state
-                .scenes
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("scene tools are not available in this build"))?;
-            let scenes = store.load()?;
-            let scene = scenes
-                .get(name)
-                .ok_or_else(|| anyhow::anyhow!("scene not found: {name}"))?;
-            let proxies = core.proxies().await?;
-            let all = proxies.get("proxies").cloned().unwrap_or_else(|| json!({}));
-            // Fail fast: validate every group and node before changing anything.
-            for (group, node) in &scene.selections {
-                let info = &all[group];
-                anyhow::ensure!(!info.is_null(), "group no longer exists: {group}");
-                let members = info.get("all").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-                anyhow::ensure!(
-                    members.iter().any(|m| m.as_str() == Some(node)),
-                    "node {node} is no longer in group {group}"
-                );
-            }
-            // Snapshot current mode and selections for rollback on mid-failure.
-            let prior_mode = core
-                .base_config()
-                .await
-                .ok()
-                .and_then(|c| c.get("mode").and_then(|m| m.as_str()).map(str::to_string));
-            let mut prior_selections: Vec<(String, String)> = Vec::new();
-            for group in scene.selections.keys() {
-                if let Some(current) = all[group].get("now").and_then(|v| v.as_str()) {
-                    prior_selections.push((group.clone(), current.to_string()));
-                }
-            }
-            let mut steps = serde_json::Map::new();
-            if let Some(mode) = &scene.mode {
-                if let Err(e) = match &state.verge {
-                    Some(verge) => verge.change_mode(mode).await,
-                    None => core.patch_base_config(json!({ "mode": mode })).await,
-                } {
-                    let rb = rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
-                    anyhow::bail!("failed to set mode {mode}: {e:#}; {rb}");
-                }
-                steps.insert("mode".into(), json!(mode));
-            }
-            let mut restored = serde_json::Map::new();
-            for (group, node) in &scene.selections {
-                if let Err(e) = core.select_node(group, node).await {
-                    let rb = rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
-                    anyhow::bail!("failed to select {node} in {group}: {e:#}; {rb}");
-                }
-                restored.insert(group.clone(), json!(node));
-            }
-            steps.insert("selections_restored".into(), json!(restored));
-            Ok(json!({ "executed": action.describe(), "steps": steps }))
-        }
+        PendingAction::ApplyScene(name) => execute_apply_scene(state, name).await,
         PendingAction::RefreshProfile(uid) => {
             let verge = state
                 .verge
@@ -229,7 +340,54 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
             let outcome = verge.refresh_profile(uid).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
+        PendingAction::SetSystemProxy(enabled) => {
+            let verge = verge_api(state)?;
+            let outcome = verge.set_system_proxy(*enabled).await?;
+            Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
+        PendingAction::SetTunMode(enabled) => {
+            let verge = verge_api(state)?;
+            let outcome = verge.set_tun_mode(*enabled).await?;
+            Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
+        PendingAction::SetMixedPort(port) => {
+            let verge = verge_api(state)?;
+            let outcome = verge.set_mixed_port(*port).await?;
+            Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
+        PendingAction::ImportProfile { url, name } => {
+            let verge = verge_api(state)?;
+            let outcome = verge.import_profile(url, name.as_deref()).await?;
+            Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
+        PendingAction::CreateProfile { name, content } => {
+            let verge = verge_api(state)?;
+            let outcome = verge.create_profile(name, content.clone()).await?;
+            Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
+        PendingAction::DeleteProfile(uid) => {
+            let verge = verge_api(state)?;
+            let outcome = verge.delete_profile(uid).await?;
+            Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
+        PendingAction::AddCustomRule { rule, position } => {
+            let verge = verge_api(state)?;
+            let outcome = verge.add_custom_rule(rule, position).await?;
+            Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
+        PendingAction::DeleteCustomRule(rule) => {
+            let verge = verge_api(state)?;
+            let outcome = verge.delete_custom_rule(rule).await?;
+            Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
     }
+}
+
+fn verge_api(state: &SharedState) -> Result<&Arc<dyn VergeApi>> {
+    state
+        .verge
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("app-level tools are not available in this build"))
 }
 
 /// Snapshot → apply → health-check → rollback on failure.
@@ -968,6 +1126,213 @@ impl ClashVergeMcp {
         }
         let action = PendingAction::SwitchProfile(req.uid.trim().to_string());
         self.gated("switch_profile", &args, action).await
+    }
+
+    #[tool(
+        description = "Set the core log level (silent | error | warning | info | debug). Patches the running core and persists to the clash config, so it survives restarts."
+    )]
+    async fn set_log_level(&self, Parameters(req): Parameters<SetLogLevelRequest>) -> Result<CallToolResult, McpError> {
+        let args = json!({ "level": req.level }).to_string();
+        let level = req.level.trim().to_ascii_lowercase();
+        if !["silent", "error", "warning", "info", "debug"].contains(&level.as_str()) {
+            self.state
+                .audit("set_log_level", &args, "rejected", Some("invalid level"));
+            return err(format!(
+                "invalid log level {:?}; expected one of: silent, error, warning, info, debug",
+                req.level
+            ));
+        }
+        let Some(verge) = self.state.verge.clone() else {
+            return err("app-level tools are not available in this build");
+        };
+        match verge.set_log_level(&level).await {
+            Ok(()) => {
+                self.state.audit("set_log_level", &args, "ok", None);
+                ok(json!({ "ok": true, "log_level": level, "persisted": true }))
+            }
+            Err(e) => {
+                self.state.audit("set_log_level", &args, "error", Some(&e.to_string()));
+                Err(internal("set log level", e))
+            }
+        }
+    }
+
+    #[tool(
+        description = "Enable or disable the OS system proxy (same as the GUI toggle; persisted in app settings). Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn set_system_proxy(&self, Parameters(req): Parameters<ToggleRequest>) -> Result<CallToolResult, McpError> {
+        let args = json!({ "enabled": req.enabled }).to_string();
+        if self.state.verge.is_none() {
+            return err("app-level tools are not available in this build");
+        }
+        self.gated("set_system_proxy", &args, PendingAction::SetSystemProxy(req.enabled))
+            .await
+    }
+
+    #[tool(
+        description = "Enable or disable TUN mode (same as the GUI toggle; needs the background service / admin rights). Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn set_tun_mode(&self, Parameters(req): Parameters<ToggleRequest>) -> Result<CallToolResult, McpError> {
+        let args = json!({ "enabled": req.enabled }).to_string();
+        if self.state.verge.is_none() {
+            return err("app-level tools are not available in this build");
+        }
+        self.gated("set_tun_mode", &args, PendingAction::SetTunMode(req.enabled))
+            .await
+    }
+
+    #[tool(
+        description = "Change the mixed (HTTP+SOCKS) proxy port; persisted in app settings and applied to the core. Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn set_mixed_port(
+        &self,
+        Parameters(req): Parameters<SetMixedPortRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "port": req.port }).to_string();
+        if self.state.verge.is_none() {
+            return err("app-level tools are not available in this build");
+        }
+        self.gated("set_mixed_port", &args, PendingAction::SetMixedPort(req.port))
+            .await
+    }
+
+    #[tool(
+        description = "Import a subscription profile from a URL (same as the GUI import: downloads, validates and registers it). Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn import_profile(
+        &self,
+        Parameters(req): Parameters<ImportProfileRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "url": req.url, "name": req.name }).to_string();
+        let url = req.url.trim().to_string();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            self.state
+                .audit("import_profile", &args, "rejected", Some("invalid url"));
+            return err("subscription url must start with http:// or https://");
+        }
+        if self.state.verge.is_none() {
+            return err("app-level tools are not available in this build");
+        }
+        let name = req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
+        self.gated("import_profile", &args, PendingAction::ImportProfile { url, name })
+            .await
+    }
+
+    #[tool(
+        description = "Create a local profile from inline YAML content (same as the GUI 'new local profile'). Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn create_profile(
+        &self,
+        Parameters(req): Parameters<CreateProfileRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "name": req.name, "has_content": req.content.is_some() }).to_string();
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            self.state
+                .audit("create_profile", &args, "rejected", Some("empty name"));
+            return err("profile name must not be empty");
+        }
+        if self.state.verge.is_none() {
+            return err("app-level tools are not available in this build");
+        }
+        self.gated(
+            "create_profile",
+            &args,
+            PendingAction::CreateProfile {
+                name,
+                content: req.content,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Delete a profile by uid (same as the GUI delete; removes the stored file). Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn delete_profile(
+        &self,
+        Parameters(req): Parameters<SwitchProfileRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "uid": req.uid }).to_string();
+        if req.uid.trim().is_empty() {
+            self.state.audit("delete_profile", &args, "rejected", Some("empty uid"));
+            return err("profile uid must not be empty");
+        }
+        if self.state.verge.is_none() {
+            return err("app-level tools are not available in this build");
+        }
+        let action = PendingAction::DeleteProfile(req.uid.trim().to_string());
+        self.gated("delete_profile", &args, action).await
+    }
+
+    #[tool(description = "List custom rules from the global Merge profile (prepend-rules and append-rules).")]
+    async fn list_custom_rules(&self) -> Result<CallToolResult, McpError> {
+        let Some(verge) = self.state.verge.clone() else {
+            return err("app-level tools are not available in this build");
+        };
+        match verge.list_custom_rules().await {
+            Ok(value) => {
+                self.state.audit("list_custom_rules", "{}", "ok", None);
+                ok(value)
+            }
+            Err(e) => {
+                self.state
+                    .audit("list_custom_rules", "{}", "error", Some(&e.to_string()));
+                Err(internal("list custom rules", e))
+            }
+        }
+    }
+
+    #[tool(
+        description = "Add a custom rule via the global Merge profile (validated, applied to the running core, rolled back on failure). Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn add_custom_rule(
+        &self,
+        Parameters(req): Parameters<CustomRuleRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "rule": req.rule, "position": req.position }).to_string();
+        let rule = req.rule.trim().to_string();
+        if let Err(reason) = validate_rule(&rule) {
+            self.state.audit("add_custom_rule", &args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
+        let position = req.position.as_deref().unwrap_or("first").trim().to_ascii_lowercase();
+        if !["first", "last"].contains(&position.as_str()) {
+            self.state
+                .audit("add_custom_rule", &args, "rejected", Some("invalid position"));
+            return err(format!("invalid position {:?}; expected first or last", position));
+        }
+        if self.state.verge.is_none() {
+            return err("app-level tools are not available in this build");
+        }
+        let action = PendingAction::AddCustomRule { rule, position };
+        self.gated("add_custom_rule", &args, action).await
+    }
+
+    #[tool(
+        description = "Delete a custom rule from the global Merge profile by its exact rule line (applied to the running core, rolled back on failure). Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn delete_custom_rule(
+        &self,
+        Parameters(req): Parameters<DeleteCustomRuleRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "rule": req.rule }).to_string();
+        let rule = req.rule.trim().to_string();
+        if rule.is_empty() {
+            self.state
+                .audit("delete_custom_rule", &args, "rejected", Some("empty rule"));
+            return err("rule must not be empty");
+        }
+        if self.state.verge.is_none() {
+            return err("app-level tools are not available in this build");
+        }
+        let action = PendingAction::DeleteCustomRule(rule);
+        self.gated("delete_custom_rule", &args, action).await
     }
 
     #[tool(

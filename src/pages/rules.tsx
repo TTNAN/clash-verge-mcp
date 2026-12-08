@@ -1,4 +1,4 @@
-import { Box } from '@mui/material'
+import { Box, Button } from '@mui/material'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -10,6 +10,7 @@ import {
   type VirtualListHandle,
 } from '@/components/base'
 import { ScrollTopButton } from '@/components/layout/scroll-top-button'
+import { CustomRulesDialog } from '@/components/rule/custom-rules-dialog'
 import { ProviderButton } from '@/components/rule/provider-button'
 import RuleItem from '@/components/rule/rule-item'
 import { usePageSearch } from '@/hooks/use-page-search'
@@ -23,6 +24,7 @@ const RulesPage = () => {
   const { searchState, match, onSearch } = usePageSearch('rules')
   const virtuosoRef = useRef<VirtualListHandle>(null)
   const [showScrollTop, setShowScrollTop] = useState(false)
+  const [customRulesOpen, setCustomRulesOpen] = useState(false)
   const pageVisible = useVisibility()
 
   // 页面可见时刷新规则数据：挂载时可见或从隐藏恢复可见各触发一次
@@ -61,6 +63,13 @@ const RulesPage = () => {
       }}
       header={
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <Button
+            variant="outlined"
+            size="small"
+            onClick={() => setCustomRulesOpen(true)}
+          >
+            {t('rules.page.custom.trigger')}
+          </Button>
           <ProviderButton />
         </Box>
       }
@@ -102,6 +111,10 @@ const RulesPage = () => {
       ) : (
         <BaseEmpty />
       )}
+      <CustomRulesDialog
+        open={customRulesOpen}
+        onClose={() => setCustomRulesOpen(false)}
+      />
     </BasePage>
   )
 }

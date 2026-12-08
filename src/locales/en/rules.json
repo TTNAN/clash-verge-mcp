@@ -8,7 +8,27 @@
         "update": "Update"
       }
     },
-    "title": "Rules"
+    "title": "Rules",
+    "custom": {
+      "trigger": "Custom Rules",
+      "title": "Custom Rules",
+      "description": "Custom rules are written to the global Merge config and apply to every subscription: pinned rules match before subscription rules, appended rules match after.",
+      "prependSection": "Pinned rules (highest priority)",
+      "appendSection": "Appended rules (before fallback)",
+      "empty": "No custom rules yet",
+      "form": {
+        "type": "Type",
+        "content": "Content",
+        "policy": "Policy",
+        "position": "Position",
+        "first": "Pin",
+        "last": "Append",
+        "add": "Add rule",
+        "contentRequired": "Rule content is required",
+        "invalidRule": "Invalid rule",
+        "duplicate": "Rule already exists"
+      }
+    }
   },
   "feedback": {
     "notifications": {

@@ -8,7 +8,27 @@
         "update": "更新"
       }
     },
-    "title": "规则"
+    "title": "规则",
+    "custom": {
+      "trigger": "自定义规则",
+      "title": "自定义规则",
+      "description": "自定义规则写入全局合并配置（Merge），对所有订阅生效：置顶规则在订阅规则之前匹配，置底规则在之后匹配。",
+      "prependSection": "置顶规则（最高优先级）",
+      "appendSection": "置底规则（兜底之前）",
+      "empty": "还没有自定义规则",
+      "form": {
+        "type": "类型",
+        "content": "内容",
+        "policy": "策略",
+        "position": "位置",
+        "first": "置顶",
+        "last": "置底",
+        "add": "添加规则",
+        "contentRequired": "请填写规则内容",
+        "invalidRule": "规则无效",
+        "duplicate": "规则已存在"
+      }
+    }
   },
   "feedback": {
     "notifications": {
