@@ -16,6 +16,7 @@ members = [
   "crates/clash-verge-proxy-view",
   "crates/clash-verge-profile",
   "crates/clash-verge-backup-archive",
+  "crates/clash-verge-mcp",
 ]
 resolver = "2"
 
@@ -66,6 +67,7 @@ clash-verge-draft = { path = "crates/clash-verge-draft" }
 clash-verge-task = { path = "crates/clash-verge-task" }
 clash-verge-media-unlock = { path = "crates/clash-verge-media-unlock" }
 clash-verge-logging = { path = "crates/clash-verge-logging" }
+clash-verge-mcp = { path = "crates/clash-verge-mcp" }
 clash-verge-signal = { path = "crates/clash-verge-signal" }
 clash-verge-i18n = { path = "crates/clash-verge-i18n" }
 clash-verge-limiter = { path = "crates/clash-verge-limiter" }

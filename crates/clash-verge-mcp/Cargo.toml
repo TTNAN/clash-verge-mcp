@@ -1,0 +1,36 @@
+[package]
+name = "clash-verge-mcp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Embedded MCP (Model Context Protocol) server for Clash Verge Rev: exposes core control to AI clients over Streamable HTTP on localhost with bearer-token auth"
+license = "MIT"
+publish = false
+
+[dependencies]
+rmcp = { version = "3.12", features = ["transport-streamable-http-server"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { workspace = true }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+async-trait = "0.1.92"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+schemars = "1.1"
+anyhow = { workspace = true }
+tracing = { workspace = true }
+uuid = { version = "1.10", features = ["v4"] }
+
+[dev-dependencies.rmcp]
+version = "3.12"
+features = [
+  "client",
+  "transport-streamable-http-client-reqwest",
+  "transport-streamable-http-server",
+]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+reqwest = { version = "0.13.2", default-features = false }
+
+[lints]
+workspace = true

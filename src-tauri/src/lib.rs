@@ -230,6 +230,8 @@ pub fn run() -> std::process::ExitCode {
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 resolve::resolve_setup_async();
                 resolve::resolve_setup_sync();
+                #[cfg(feature = "mcp")]
+                crate::feat::mcp::init_mcp_server();
                 #[cfg(target_os = "linux")]
                 resolve::init_signal();
             })) {

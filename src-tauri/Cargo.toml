@@ -15,8 +15,9 @@ name = "app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-default = ["custom-protocol"]
+default = ["custom-protocol", "mcp"]
 custom-protocol = ["tauri/custom-protocol"]
+mcp = ["dep:clash-verge-mcp"]
 tauri-dev = ["dep:tauri-plugin-devtools"]
 tokio-trace = ["clash-verge-logging/tokio-trace"]
 chrome-trace = ["clash-verge-logging/chrome-trace"]
@@ -43,6 +44,7 @@ clash-verge-profile-script = { workspace = true }
 clash-verge-proxy-view = { workspace = true }
 clash-verge-profile = { workspace = true }
 clash-verge-backup-archive = { workspace = true }
+clash-verge-mcp = { workspace = true, optional = true }
 tauri-plugin-clash-verge-sysinfo = { workspace = true }
 tauri-plugin-clipboard-manager = { workspace = true }
 tauri = { workspace = true, features = [
