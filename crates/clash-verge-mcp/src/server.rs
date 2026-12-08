@@ -19,6 +19,24 @@ pub struct SwitchModeRequest {
     pub mode: String,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct DelayGroupRequest {
+    /// Name of the proxy group to latency-test
+    pub group: String,
+    /// URL used for the latency test (default: https://www.gstatic.com/generate_204)
+    pub test_url: Option<String>,
+    /// Per-node timeout in milliseconds (default: 5000)
+    pub timeout_ms: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SelectNodeRequest {
+    /// Name of the proxy group (e.g. "PROXY")
+    pub group: String,
+    /// Name of the node to select inside that group
+    pub node: String,
+}
+
 #[derive(Clone)]
 pub struct ClashVergeMcp {
     core: Arc<dyn CoreApi>,
@@ -84,6 +102,82 @@ impl ClashVergeMcp {
             .map_err(|e| internal("switch mode", e))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             json!({ "ok": true, "mode": mode }).to_string(),
+        )]))
+    }
+
+    #[tool(description = "List live connections through the core: chains, rules that matched, traffic per connection")]
+    async fn get_connections(&self) -> Result<CallToolResult, McpError> {
+        let value = self
+            .core
+            .connections()
+            .await
+            .map_err(|e| internal("list connections", e))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]))
+    }
+
+    #[tool(description = "List all active proxy rules in order (first match wins)")]
+    async fn get_rules(&self) -> Result<CallToolResult, McpError> {
+        let value = self.core.rules().await.map_err(|e| internal("list rules", e))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]))
+    }
+
+    #[tool(description = "List rule providers with their vehicle types and rule counts")]
+    async fn get_rule_providers(&self) -> Result<CallToolResult, McpError> {
+        let value = self
+            .core
+            .rule_providers()
+            .await
+            .map_err(|e| internal("list rule providers", e))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]))
+    }
+
+    #[tool(description = "List proxy providers with their nodes and health-check status")]
+    async fn get_proxy_providers(&self) -> Result<CallToolResult, McpError> {
+        let value = self
+            .core
+            .proxy_providers()
+            .await
+            .map_err(|e| internal("list proxy providers", e))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]))
+    }
+
+    #[tool(description = "Latency-test every node in a proxy group and return per-node delays in milliseconds")]
+    async fn test_group_delay(
+        &self,
+        Parameters(req): Parameters<DelayGroupRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        if req.group.trim().is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "group name must not be empty",
+            )]));
+        }
+        let test_url = req
+            .test_url
+            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
+        let timeout_ms = req.timeout_ms.unwrap_or(5000);
+        let value = self
+            .core
+            .delay_group(req.group.trim(), &test_url, timeout_ms)
+            .await
+            .map_err(|e| internal("test group delay", e))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]))
+    }
+
+    #[tool(description = "Select a node inside a proxy group (the same action as clicking a node in the GUI)")]
+    async fn select_node(&self, Parameters(req): Parameters<SelectNodeRequest>) -> Result<CallToolResult, McpError> {
+        let group = req.group.trim();
+        let node = req.node.trim();
+        if group.is_empty() || node.is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "group and node must not be empty",
+            )]));
+        }
+        self.core
+            .select_node(group, node)
+            .await
+            .map_err(|e| internal("select node", e))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            json!({ "ok": true, "group": group, "node": node }).to_string(),
         )]))
     }
 }

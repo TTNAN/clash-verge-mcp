@@ -32,6 +32,33 @@ impl CoreApi for MockCore {
         }
         Ok(())
     }
+
+    async fn connections(&self) -> Result<Value> {
+        Ok(json!({ "connections": [], "downloadTotal": 0, "uploadTotal": 0 }))
+    }
+
+    async fn rules(&self) -> Result<Value> {
+        Ok(json!({ "rules": [{ "type": "MATCH", "payload": "", "proxy": "DIRECT" }] }))
+    }
+
+    async fn rule_providers(&self) -> Result<Value> {
+        Ok(json!({ "providers": {} }))
+    }
+
+    async fn proxy_providers(&self) -> Result<Value> {
+        Ok(json!({ "providers": {} }))
+    }
+
+    async fn delay_group(&self, group: &str, _test_url: &str, _timeout_ms: u32) -> Result<Value> {
+        Ok(json!({ group: { "node-a": 42 } }))
+    }
+
+    async fn select_node(&self, group: &str, node: &str) -> Result<()> {
+        if node == "missing-node" {
+            anyhow::bail!("proxy {node} not found in group {group}");
+        }
+        Ok(())
+    }
 }
 
 fn mock_config(token: &str) -> McpConfig {
@@ -133,6 +160,61 @@ async fn tools_roundtrip_over_mcp() {
         .expect("get_mode");
     let text = format!("{:?}", mode.content);
     assert!(text.contains("global"), "mode did not switch: {text}");
+
+    for (name, expect) in [
+        ("get_connections", "connections"),
+        ("get_rules", "MATCH"),
+        ("get_rule_providers", "providers"),
+        ("get_proxy_providers", "providers"),
+    ] {
+        let result = client
+            .call_tool(CallToolRequestParams::new(name))
+            .await
+            .expect("tool call failed");
+        let text = format!("{:?}", result.content);
+        assert!(text.contains(expect), "{name} payload missing {expect}: {text}");
+    }
+
+    let delay = client
+        .call_tool(
+            CallToolRequestParams::new("test_group_delay")
+                .with_arguments(json!({ "group": "proxy" }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("test_group_delay");
+    let text = format!("{:?}", delay.content);
+    assert!(text.contains("node-a"), "delay payload: {text}");
+
+    let selected = client
+        .call_tool(
+            CallToolRequestParams::new("select_node").with_arguments(
+                json!({ "group": "proxy", "node": "node-a" })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("select_node");
+    assert_eq!(
+        selected.is_error,
+        Some(false),
+        "select_node failed: {:?}",
+        selected.content
+    );
+
+    // A core-side failure surfaces as a protocol-level error.
+    let select_missing = client
+        .call_tool(
+            CallToolRequestParams::new("select_node").with_arguments(
+                json!({ "group": "proxy", "node": "missing-node" })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            ),
+        )
+        .await;
+    assert!(select_missing.is_err(), "missing node must error");
 
     let invalid = client
         .call_tool(

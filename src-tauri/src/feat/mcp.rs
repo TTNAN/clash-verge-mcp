@@ -36,6 +36,36 @@ impl CoreApi for MihomoCoreApi {
         Handle::mihomo().patch_base_config(&patch).await?;
         Ok(())
     }
+
+    async fn connections(&self) -> Result<serde_json::Value> {
+        let connections = Handle::mihomo().get_connections().await?;
+        Ok(serde_json::to_value(connections)?)
+    }
+
+    async fn rules(&self) -> Result<serde_json::Value> {
+        let rules = Handle::mihomo().get_rules().await?;
+        Ok(serde_json::to_value(rules)?)
+    }
+
+    async fn rule_providers(&self) -> Result<serde_json::Value> {
+        let providers = Handle::mihomo().get_rule_providers().await?;
+        Ok(serde_json::to_value(providers)?)
+    }
+
+    async fn proxy_providers(&self) -> Result<serde_json::Value> {
+        let providers = Handle::mihomo().get_proxy_providers().await?;
+        Ok(serde_json::to_value(providers)?)
+    }
+
+    async fn delay_group(&self, group: &str, test_url: &str, timeout_ms: u32) -> Result<serde_json::Value> {
+        let delays = Handle::mihomo().delay_group(group, test_url, timeout_ms).await?;
+        Ok(serde_json::to_value(delays)?)
+    }
+
+    async fn select_node(&self, group: &str, node: &str) -> Result<()> {
+        Handle::mihomo().select_node_for_group(group, node).await?;
+        Ok(())
+    }
 }
 
 fn config_path() -> Result<PathBuf> {
