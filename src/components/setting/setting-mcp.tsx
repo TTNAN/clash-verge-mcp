@@ -247,7 +247,9 @@ const SettingMcp = ({ onError }: Props) => {
                 color: entry.outcome === 'ok' ? 'text.secondary' : 'error.main',
               }}
             >
-              {dayjs(entry.ts_unix * 1000).format('MM-DD HH:mm:ss')}{' '}
+              {entry.ts_unix
+                ? dayjs(entry.ts_unix * 1000).format('MM-DD HH:mm:ss')
+                : '--'}{' '}
               {entry.tool} {entry.outcome}
             </Typography>
           ))}
