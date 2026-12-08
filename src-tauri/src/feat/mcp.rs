@@ -570,12 +570,11 @@ fn merge_rule_list(mapping: &serde_yaml_ng::Mapping, key: &str) -> Vec<std::stri
     mapping
         .get(serde_yaml_ng::Value::from(key))
         .and_then(|v| v.as_sequence())
-        .map(|seq| {
+        .map_or_else(Vec::new, |seq| {
             seq.iter()
                 .filter_map(|v| v.as_str().map(std::string::String::from))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Replace one rule list in the Merge mapping and persist it through the same
