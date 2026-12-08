@@ -11,6 +11,7 @@ struct MockCore {
     mode: Mutex<String>,
     fail_health_check: Mutex<bool>,
     closed: Mutex<Vec<String>>,
+    selected: Mutex<Vec<(String, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -23,7 +24,10 @@ impl CoreApi for MockCore {
     }
 
     async fn proxies(&self) -> Result<Value> {
-        Ok(json!({ "proxies": { "DIRECT": { "name": "DIRECT", "type": "Direct" } } }))
+        Ok(json!({ "proxies": {
+            "DIRECT": { "name": "DIRECT", "type": "Direct" },
+            "Proxy": { "name": "Proxy", "type": "Selector", "now": "node-a", "all": ["node-a", "node-b"] }
+        } }))
     }
 
     async fn base_config(&self) -> Result<Value> {
@@ -62,6 +66,10 @@ impl CoreApi for MockCore {
         if node == "missing-node" {
             anyhow::bail!("proxy {node} not found in group {group}");
         }
+        self.selected
+            .lock()
+            .expect("selected lock")
+            .push((group.to_string(), node.to_string()));
         Ok(())
     }
 
@@ -163,8 +171,15 @@ fn mock_config(token: &str) -> McpConfig {
         token: token.to_string(),
         require_confirmation: true,
         confirmation_ttl_secs: 60,
+        scenes_path: Some(std::env::temp_dir().join(format!(
+            "mcp-scenes-it-{}-{}.json",
+            std::process::id(),
+            SCENE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))),
     }
 }
+
+static SCENE_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[tokio::test]
 async fn rejects_missing_and_wrong_token() {
@@ -521,6 +536,97 @@ async fn confirmation_gate_executes_once_and_rolls_back_unhealthy_writes() {
         .map(|t| t.text.clone())
         .expect("text content");
     assert!(switched_text.contains("sub-b"), "switch outcome: {switched_text}");
+
+    // 4c. Scene roundtrip: capture, list, gated apply, delete.
+    let saved = client
+        .call_tool(
+            CallToolRequestParams::new("save_scene").with_arguments(
+                json!({ "name": "it-scene", "description": "roundtrip" })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("save_scene");
+    assert_eq!(saved.is_error, Some(false));
+    let saved_text = saved
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    assert!(
+        saved_text.contains("node-a"),
+        "scene must capture the selector: {saved_text}"
+    );
+
+    let listed = client
+        .call_tool(CallToolRequestParams::new("list_scenes"))
+        .await
+        .expect("list_scenes");
+    let listed_text = listed
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    assert!(listed_text.contains("it-scene"), "list: {listed_text}");
+
+    let pending_apply = client
+        .call_tool(
+            CallToolRequestParams::new("apply_scene")
+                .with_arguments(json!({ "name": "it-scene" }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("apply_scene");
+    let apply_text = pending_apply
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    let apply_payload: Value = serde_json::from_str(&apply_text).expect("json payload");
+    let apply_token = apply_payload["token"].as_str().expect("token").to_string();
+    assert!(
+        core.selected.lock().expect("selected").is_empty(),
+        "apply must wait for confirmation"
+    );
+    let confirmed_apply = client
+        .call_tool(
+            CallToolRequestParams::new("confirm_action")
+                .with_arguments(json!({ "token": apply_token }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("confirm apply");
+    assert_eq!(
+        confirmed_apply.is_error,
+        Some(false),
+        "apply confirm: {:?}",
+        confirmed_apply.content
+    );
+    assert!(
+        core.selected
+            .lock()
+            .expect("selected")
+            .contains(&("Proxy".to_string(), "node-a".to_string())),
+        "apply must restore the captured selection"
+    );
+
+    let deleted = client
+        .call_tool(
+            CallToolRequestParams::new("delete_scene")
+                .with_arguments(json!({ "name": "it-scene" }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("delete_scene");
+    let deleted_text = deleted
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    assert!(deleted_text.contains("true"), "delete: {deleted_text}");
 
     // 5. Audit log captured the whole flow.
     client.cancel().await.expect("close client");

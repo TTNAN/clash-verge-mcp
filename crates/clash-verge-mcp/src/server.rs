@@ -24,6 +24,7 @@ const VALID_MODES: [&str; 3] = ["rule", "global", "direct"];
 pub struct SharedState {
     pub core: Arc<dyn CoreApi>,
     pub verge: Option<Arc<dyn VergeApi>>,
+    pub scenes: Option<crate::scenes::SceneStore>,
     pub confirmations: ConfirmationStore,
     pub audit: Option<AuditLog>,
     pub require_confirmation: bool,
@@ -78,6 +79,21 @@ pub struct ProviderRequest {
 pub struct SwitchProfileRequest {
     /// Profile uid from list_profiles
     pub uid: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SaveSceneRequest {
+    /// Scene name (overwrites an existing scene with the same name)
+    pub name: String,
+    /// Optional human-readable note
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SceneNameRequest {
+    /// Scene name from list_scenes
+    pub name: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -139,6 +155,50 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
                 .ok_or_else(|| anyhow::anyhow!("app-level tools are not available in this build"))?;
             let outcome = verge.switch_profile(uid).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
+        PendingAction::ApplyScene(name) => {
+            let store = state
+                .scenes
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("scene tools are not available in this build"))?;
+            let scenes = store.load()?;
+            let scene = scenes
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("scene not found: {name}"))?;
+            let mut steps = serde_json::Map::new();
+            if let Some(mode) = &scene.mode {
+                core.patch_base_config(json!({ "mode": mode })).await?;
+                steps.insert("mode".into(), json!(mode));
+            }
+            let proxies = core.proxies().await?;
+            let all = proxies.get("proxies").cloned().unwrap_or_else(|| json!({}));
+            let mut restored = serde_json::Map::new();
+            let mut skipped = serde_json::Map::new();
+            for (group, node) in &scene.selections {
+                let info = &all[group];
+                if info.is_null() {
+                    skipped.insert(group.clone(), json!("group no longer exists"));
+                    continue;
+                }
+                let members = info.get("all").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+                if !members.iter().any(|m| m.as_str() == Some(node)) {
+                    skipped.insert(group.clone(), json!(format!("node {node} is no longer in the group")));
+                    continue;
+                }
+                match core.select_node(group, node).await {
+                    Ok(()) => {
+                        restored.insert(group.clone(), json!(node));
+                    }
+                    Err(e) => {
+                        skipped.insert(group.clone(), json!(e.to_string()));
+                    }
+                }
+            }
+            steps.insert("selections_restored".into(), json!(restored));
+            if !skipped.is_empty() {
+                steps.insert("selections_skipped".into(), json!(skipped));
+            }
+            Ok(json!({ "executed": action.describe(), "steps": steps }))
         }
         PendingAction::RefreshProfile(uid) => {
             let verge = state
@@ -605,6 +665,137 @@ impl ClashVergeMcp {
         }
         let action = PendingAction::RefreshProfile(req.uid.trim().to_string());
         self.gated("refresh_profile", &args, action).await
+    }
+
+    #[tool(
+        description = "Capture the current mode and every selector group's chosen node as a named scene for one-call restore later."
+    )]
+    async fn save_scene(&self, Parameters(req): Parameters<SaveSceneRequest>) -> Result<CallToolResult, McpError> {
+        let args = json!({ "name": req.name, "description": req.description }).to_string();
+        let Some(store) = &self.state.scenes else {
+            return err("scene tools are not available in this build");
+        };
+        if req.name.trim().is_empty() {
+            self.state.audit("save_scene", &args, "rejected", Some("empty name"));
+            return err("scene name must not be empty");
+        }
+        let proxies = match self.state.core.proxies().await {
+            Ok(p) => p,
+            Err(e) => {
+                self.state.audit("save_scene", &args, "error", Some(&e.to_string()));
+                return Err(internal("read proxies", e));
+            }
+        };
+        let mode = self
+            .state
+            .core
+            .base_config()
+            .await
+            .ok()
+            .and_then(|c| c.get("mode").and_then(|m| m.as_str()).map(str::to_string));
+        let mut selections = std::collections::BTreeMap::new();
+        if let Some(map) = proxies.get("proxies").and_then(|p| p.as_object()) {
+            for (name, info) in map {
+                let is_selector = info.get("type").and_then(|t| t.as_str()) == Some("Selector");
+                let now = info.get("now").and_then(|n| n.as_str()).unwrap_or("");
+                if is_selector && !now.is_empty() {
+                    selections.insert(name.clone(), now.to_string());
+                }
+            }
+        }
+        let scene = crate::scenes::Scene {
+            name: req.name.trim().to_string(),
+            description: req.description.trim().to_string(),
+            created: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            mode,
+            selections,
+        };
+        let result = || -> Result<serde_json::Value> {
+            let mut scenes = store.load()?;
+            scenes.insert(scene.name.clone(), scene.clone());
+            store.save(&scenes)?;
+            Ok(serde_json::to_value(&scene)?)
+        }();
+        match result {
+            Ok(v) => {
+                self.state.audit("save_scene", &args, "ok", None);
+                ok(v)
+            }
+            Err(e) => {
+                self.state.audit("save_scene", &args, "error", Some(&e.to_string()));
+                Err(internal("save scene", e))
+            }
+        }
+    }
+
+    #[tool(description = "List saved scenes with their mode and per-group selections.")]
+    async fn list_scenes(&self) -> Result<CallToolResult, McpError> {
+        let Some(store) = &self.state.scenes else {
+            return err("scene tools are not available in this build");
+        };
+        match store.load() {
+            Ok(scenes) => {
+                self.state.audit("list_scenes", "{}", "ok", None);
+                ok(json!({ "scenes": scenes.values().collect::<Vec<_>>() }))
+            }
+            Err(e) => {
+                self.state.audit("list_scenes", "{}", "error", Some(&e.to_string()));
+                Err(internal("list scenes", e))
+            }
+        }
+    }
+
+    #[tool(
+        description = "Delete a saved scene by name. This only removes the preset; it does not touch the running core."
+    )]
+    async fn delete_scene(&self, Parameters(req): Parameters<SceneNameRequest>) -> Result<CallToolResult, McpError> {
+        let args = json!({ "name": req.name }).to_string();
+        let Some(store) = &self.state.scenes else {
+            return err("scene tools are not available in this build");
+        };
+        let result = || -> Result<serde_json::Value> {
+            let mut scenes = store.load()?;
+            let removed = scenes.remove(req.name.trim()).is_some();
+            store.save(&scenes)?;
+            Ok(json!({ "deleted": removed }))
+        }();
+        match result {
+            Ok(v) => {
+                self.state.audit("delete_scene", &args, "ok", None);
+                ok(v)
+            }
+            Err(e) => {
+                self.state.audit("delete_scene", &args, "error", Some(&e.to_string()));
+                Err(internal("delete scene", e))
+            }
+        }
+    }
+
+    #[tool(
+        description = "Apply a saved scene: set its mode and re-select its stored nodes in each group (skips groups/nodes that no longer exist). Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn apply_scene(&self, Parameters(req): Parameters<SceneNameRequest>) -> Result<CallToolResult, McpError> {
+        let args = json!({ "name": req.name }).to_string();
+        if req.name.trim().is_empty() {
+            self.state.audit("apply_scene", &args, "rejected", Some("empty name"));
+            return err("scene name must not be empty");
+        }
+        let Some(store) = &self.state.scenes else {
+            return err("scene tools are not available in this build");
+        };
+        match store.load() {
+            Ok(scenes) if scenes.contains_key(req.name.trim()) => {}
+            Ok(_) => {
+                self.state
+                    .audit("apply_scene", &args, "rejected", Some("unknown scene"));
+                return err("scene not found");
+            }
+            Err(e) => return Err(internal("load scenes", e)),
+        }
+        let action = PendingAction::ApplyScene(req.name.trim().to_string());
+        self.gated("apply_scene", &args, action).await
     }
 
     #[tool(
