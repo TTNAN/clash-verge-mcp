@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 rmcp = { version = "3.12", features = ["transport-streamable-http-server"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 tokio = { workspace = true }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 async-trait = "0.1.92"
@@ -19,6 +19,9 @@ schemars = "1.1"
 anyhow = { workspace = true }
 tracing = { workspace = true }
 uuid = { version = "1.10", features = ["v4"] }
+sha2 = "0.10"
+base64 = "0.22"
+serde_urlencoded = "0.7"
 
 [dev-dependencies.rmcp]
 version = "3.12"
@@ -30,7 +33,7 @@ features = [
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-reqwest = { version = "0.13.2", default-features = false }
+reqwest = { version = "0.13.2", default-features = false, features = ["json", "form"] }
 
 [lints]
 workspace = true
