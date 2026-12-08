@@ -123,6 +123,24 @@ impl VergeApi for VergeAppApi {
         Ok(serde_json::to_value(&*profiles)?)
     }
 
+    async fn verge_config(&self) -> Result<serde_json::Value> {
+        let verge = Config::verge().await.data_arc().clone();
+        serde_json::to_value(verge.as_ref()).map_err(|e| anyhow::anyhow!(e.to_string()))
+    }
+
+    async fn runtime_yaml(&self) -> Result<String> {
+        crate::cmd::runtime::get_runtime_yaml()
+            .await
+            .map_err(|e| anyhow::anyhow!(format!("{e:?}")))
+    }
+
+    async fn runtime_logs(&self) -> Result<serde_json::Value> {
+        let logs = crate::cmd::runtime::get_runtime_logs()
+            .await
+            .map_err(|e| anyhow::anyhow!(format!("{e:?}")))?;
+        serde_json::to_value(logs).map_err(|e| anyhow::anyhow!(e.to_string()))
+    }
+
     async fn switch_profile(&self, uid: &str) -> Result<serde_json::Value> {
         let outcome = crate::cmd::profile::patch_profiles_config_by_profile_index(uid.to_string())
             .await
