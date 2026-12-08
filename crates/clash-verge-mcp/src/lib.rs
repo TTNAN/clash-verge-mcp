@@ -106,6 +106,17 @@ pub trait CoreApi: Send + Sync + 'static {
     async fn update_geo(&self) -> Result<()>;
 }
 
+/// App-level (Verge) operations exposed to MCP tools, implemented by the
+/// glue layer in `src-tauri`. Kept separate from [`CoreApi`]: the core
+/// client talks to the running kernel, these talk to the app's own state.
+#[async_trait::async_trait]
+pub trait VergeApi: Send + Sync + 'static {
+    /// Profile list with the current profile id.
+    async fn profiles(&self) -> Result<serde_json::Value>;
+    /// Switch the active profile (app-level: re-render + core reload).
+    async fn switch_profile(&self, uid: &str) -> Result<serde_json::Value>;
+}
+
 /// Handle to a running MCP server instance.
 pub struct McpServerHandle {
     pub addr: SocketAddr,
@@ -124,8 +135,10 @@ impl McpServerHandle {
 /// Start the MCP server. Fails on non-loopback hosts and on empty tokens.
 ///
 /// `audit` is the JSONL audit-log path; `None` disables audit logging.
+/// `verge` enables the app-level tools (profiles) when present.
 pub async fn start(
     core: Arc<dyn CoreApi>,
+    verge: Option<Arc<dyn VergeApi>>,
     config: McpConfig,
     audit: Option<&std::path::Path>,
 ) -> Result<McpServerHandle> {
@@ -146,6 +159,7 @@ pub async fn start(
     };
     let shared = server::SharedState {
         core,
+        verge,
         confirmations: ConfirmationStore::default(),
         audit: audit_log,
         require_confirmation: config.require_confirmation,

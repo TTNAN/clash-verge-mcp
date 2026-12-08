@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use clash_verge_mcp::{start, CoreApi, McpConfig};
+use clash_verge_mcp::{start, CoreApi, McpConfig, VergeApi};
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -110,6 +110,31 @@ impl CoreApi for MockCore {
     }
 }
 
+struct MockVerge {
+    current: Mutex<String>,
+}
+
+#[async_trait::async_trait]
+impl VergeApi for MockVerge {
+    async fn profiles(&self) -> Result<Value> {
+        Ok(json!({
+            "current": *self.current.lock().expect("verge lock"),
+            "items": [
+                { "uid": "sub-a", "name": "Airport A", "type": "remote" },
+                { "uid": "sub-b", "name": "Airport B", "type": "remote" },
+            ],
+        }))
+    }
+
+    async fn switch_profile(&self, uid: &str) -> Result<Value> {
+        if !["sub-a", "sub-b"].contains(&uid) {
+            anyhow::bail!("profile {uid} not found");
+        }
+        *self.current.lock().expect("verge lock") = uid.to_string();
+        Ok(json!({ "switched": uid }))
+    }
+}
+
 fn mock_config(token: &str) -> McpConfig {
     McpConfig {
         enabled: true,
@@ -123,7 +148,7 @@ fn mock_config(token: &str) -> McpConfig {
 
 #[tokio::test]
 async fn rejects_missing_and_wrong_token() {
-    let server = start(Arc::new(MockCore::default()), mock_config("good-token"), None)
+    let server = start(Arc::new(MockCore::default()), None, mock_config("good-token"), None)
         .await
         .expect("start");
     let url = format!("http://{}/mcp", server.addr);
@@ -155,10 +180,10 @@ async fn rejects_missing_and_wrong_token() {
 async fn refuses_non_loopback_and_empty_token() {
     let mut cfg = mock_config("t");
     cfg.host = "0.0.0.0".to_string();
-    assert!(start(Arc::new(MockCore::default()), cfg, None).await.is_err());
+    assert!(start(Arc::new(MockCore::default()), None, cfg, None).await.is_err());
 
     let cfg = mock_config("");
-    assert!(start(Arc::new(MockCore::default()), cfg, None).await.is_err());
+    assert!(start(Arc::new(MockCore::default()), None, cfg, None).await.is_err());
 }
 
 #[tokio::test]
@@ -169,7 +194,7 @@ async fn tools_roundtrip_over_mcp() {
         ServiceExt as _,
     };
 
-    let server = start(Arc::new(MockCore::default()), mock_config("secret"), None)
+    let server = start(Arc::new(MockCore::default()), None, mock_config("secret"), None)
         .await
         .expect("start");
 
@@ -287,7 +312,7 @@ async fn wrong_token_cannot_initialize() {
         ServiceExt as _,
     };
 
-    let server = start(Arc::new(MockCore::default()), mock_config("secret"), None)
+    let server = start(Arc::new(MockCore::default()), None, mock_config("secret"), None)
         .await
         .expect("start");
     let config =
@@ -310,9 +335,16 @@ async fn confirmation_gate_executes_once_and_rolls_back_unhealthy_writes() {
     std::fs::create_dir_all(&audit_dir).expect("mkdir");
     let audit_path = audit_dir.join("audit.jsonl");
 
-    let server = start(core.clone(), mock_config("secret"), Some(&audit_path))
-        .await
-        .expect("start");
+    let server = start(
+        core.clone(),
+        Some(Arc::new(MockVerge {
+            current: Mutex::new("sub-a".to_string()),
+        })),
+        mock_config("secret"),
+        Some(&audit_path),
+    )
+    .await
+    .expect("start");
     let config =
         StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
     let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
@@ -420,6 +452,56 @@ async fn confirmation_gate_executes_once_and_rolls_back_unhealthy_writes() {
     let after = core.mode.lock().expect("mode").clone();
     assert_eq!(before, after, "rollback must restore the previous mode");
 
+    // 4b. App-level gated op: switch_profile goes through the same gate.
+    let profiles = client
+        .call_tool(CallToolRequestParams::new("list_profiles"))
+        .await
+        .expect("list_profiles");
+    let profiles_text = profiles
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    assert!(profiles_text.contains("sub-a"), "profiles payload: {profiles_text}");
+
+    let pending_switch = client
+        .call_tool(
+            CallToolRequestParams::new("switch_profile")
+                .with_arguments(json!({ "uid": "sub-b" }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("switch_profile");
+    assert_eq!(pending_switch.is_error, Some(false));
+    let switch_text = pending_switch
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    let switch_payload: Value = serde_json::from_str(&switch_text).expect("json payload");
+    let switch_token = switch_payload["token"].as_str().expect("token").to_string();
+    let confirmed_switch = client
+        .call_tool(
+            CallToolRequestParams::new("confirm_action")
+                .with_arguments(json!({ "token": switch_token }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("confirm switch");
+    assert_eq!(
+        confirmed_switch.is_error,
+        Some(false),
+        "switch confirm: {:?}",
+        confirmed_switch.content
+    );
+    let switched_text = confirmed_switch
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    assert!(switched_text.contains("sub-b"), "switch outcome: {switched_text}");
+
     // 5. Audit log captured the whole flow.
     client.cancel().await.expect("close client");
     server.stop().await;
@@ -427,6 +509,7 @@ async fn confirmation_gate_executes_once_and_rolls_back_unhealthy_writes() {
     assert!(raw.contains("close_all_connections"), "audit missing request: {raw}");
     assert!(raw.contains("confirm_action"), "audit missing confirm: {raw}");
     assert!(raw.contains("switch_mode"), "audit missing switch: {raw}");
+    assert!(raw.contains("switch_profile"), "audit missing profile switch: {raw}");
     assert!(raw.contains("rolled_back"), "audit missing rollback: {raw}");
     assert!(!raw.contains("secret"), "audit must never contain the bearer token");
     std::fs::remove_dir_all(&audit_dir).ok();
