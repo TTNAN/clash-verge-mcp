@@ -747,7 +747,7 @@ impl ClashVergeMcp {
         let seconds = req.seconds.unwrap_or(3).clamp(1, 30);
         let args = json!({ "seconds": seconds }).to_string();
         self.read("sample_traffic", &args, {
-            let core = self.state.core.clone();
+            let core = std::sync::Arc::clone(&self.state.core);
             async move { core.sample_traffic(seconds).await }
         })
         .await
