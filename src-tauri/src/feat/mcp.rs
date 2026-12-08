@@ -124,8 +124,8 @@ impl VergeApi for VergeAppApi {
     }
 
     async fn verge_config(&self) -> Result<serde_json::Value> {
-        let verge = Config::verge().await.data_arc().clone();
-        serde_json::to_value(verge.as_ref()).map_err(|e| anyhow::anyhow!(e.to_string()))
+        let verge = Config::verge().await.data_arc();
+        serde_json::to_value(&*verge).map_err(|e| anyhow::anyhow!(e.to_string()))
     }
 
     async fn runtime_yaml(&self) -> Result<String> {
