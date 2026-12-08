@@ -152,6 +152,39 @@
           }
         }
       }
+    },
+    "mcp": {
+      "title": "MCP Server",
+      "toggles": {
+        "enable": "Enable MCP Server"
+      },
+      "fields": {
+        "port": "Listen Port",
+        "portHint": "Applied immediately; changing the port restarts the MCP server",
+        "token": "Bearer Token",
+        "status": "Status",
+        "tools": "Available Tools",
+        "toolsCount": "{{count}} tools",
+        "audit": "Recent Activity",
+        "auditEmpty": "No calls recorded yet"
+      },
+      "statuses": {
+        "listening": "Listening at {{addr}}",
+        "stopped": "Stopped"
+      },
+      "actions": {
+        "copy": "Copy token",
+        "show": "Show token",
+        "hide": "Hide token",
+        "regenerate": "Regenerate token",
+        "refresh": "Refresh"
+      },
+      "feedback": {
+        "updated": "MCP settings updated",
+        "invalidPort": "Invalid port (1-65535)",
+        "tokenCopied": "Token copied",
+        "tokenRegenerated": "Token regenerated; update your MCP client config"
+      }
     }
   },
   "components": {

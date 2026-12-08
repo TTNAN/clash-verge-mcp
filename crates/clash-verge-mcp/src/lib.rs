@@ -23,6 +23,45 @@ use tokio_util::sync::CancellationToken;
 pub use audit::AuditLog;
 pub use confirm::{ConfirmationStore, PendingAction};
 pub use scenes::{Scene, SceneStore};
+
+/// Every tool the server registers, for status surfaces (settings page).
+/// Keep in sync with the `#[tool]` methods in server.rs.
+pub const TOOL_NAMES: &[&str] = &[
+    "get_version",
+    "get_proxies",
+    "get_mode",
+    "get_base_config",
+    "switch_mode",
+    "get_connections",
+    "get_rules",
+    "get_rule_providers",
+    "get_proxy_providers",
+    "test_group_delay",
+    "select_node",
+    "update_proxy_provider",
+    "healthcheck_proxy_provider",
+    "update_rule_provider",
+    "update_geo",
+    "close_all_connections",
+    "close_connection",
+    "flush_fakeip_cache",
+    "flush_dns_cache",
+    "restart_core",
+    "list_profiles",
+    "get_verge_config",
+    "get_runtime_yaml",
+    "get_runtime_logs",
+    "get_profile_content",
+    "refresh_profile",
+    "save_scene",
+    "list_scenes",
+    "delete_scene",
+    "apply_scene",
+    "sample_traffic",
+    "switch_profile",
+    "confirm_action",
+    "cancel_action",
+];
 pub use server::ClashVergeMcp;
 
 /// Generate a fresh random bearer token for first-run configuration.

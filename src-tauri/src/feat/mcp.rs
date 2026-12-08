@@ -4,7 +4,12 @@
 //! fresh bearer token on first run. Startup never blocks or fails app boot:
 //! any error is logged and the app continues without MCP.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
+
+use tokio::sync::Mutex;
 
 use anyhow::{Context as _, Result};
 use clash_verge_logging::{Type, logging};
@@ -211,24 +216,40 @@ fn load_or_create_config() -> Result<McpConfig> {
     Ok(config)
 }
 
+/// Live server handle; `None` while the server is stopped.
+static MCP_HANDLE: OnceLock<Mutex<Option<clash_verge_mcp::McpServerHandle>>> = OnceLock::new();
+
+fn handle_slot() -> &'static Mutex<Option<clash_verge_mcp::McpServerHandle>> {
+    MCP_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+async fn launch(mut config: McpConfig) -> Result<clash_verge_mcp::McpServerHandle> {
+    let audit_path = dirs::app_home_dir().ok().map(|dir| dir.join("mcp-audit.jsonl"));
+    if config.scenes_path.is_none() {
+        config.scenes_path = dirs::app_home_dir().ok().map(|dir| dir.join("mcp-scenes.json"));
+    }
+    clash_verge_mcp::start(
+        Arc::new(MihomoCoreApi),
+        Some(Arc::new(VergeAppApi)),
+        config,
+        audit_path.as_deref(),
+    )
+    .await
+}
+
+fn save_config(config: &McpConfig) -> Result<()> {
+    let path = config_path()?;
+    let raw = serde_json::to_string_pretty(config)?;
+    std::fs::write(&path, raw).with_context(|| format!("write {}", path.display()))
+}
+
 /// Start the MCP server in the background when enabled in mcp.json.
 pub fn init_mcp_server() {
     AsyncHandler::spawn(|| async move {
         match load_or_create_config() {
-            Ok(mut config) if config.enabled => {
+            Ok(config) if config.enabled => {
                 let port = config.port;
-                let audit_path = dirs::app_home_dir().ok().map(|dir| dir.join("mcp-audit.jsonl"));
-                if config.scenes_path.is_none() {
-                    config.scenes_path = dirs::app_home_dir().ok().map(|dir| dir.join("mcp-scenes.json"));
-                }
-                match clash_verge_mcp::start(
-                    Arc::new(MihomoCoreApi),
-                    Some(Arc::new(VergeAppApi)),
-                    config,
-                    audit_path.as_deref(),
-                )
-                .await
-                {
+                match launch(config).await {
                     Ok(handle) => {
                         logging!(
                             info,
@@ -236,9 +257,7 @@ pub fn init_mcp_server() {
                             "MCP server ready on http://{} (bearer token in mcp.json)",
                             handle.addr
                         );
-                        // The server runs for the app's lifetime; dropping the
-                        // handle would not stop it, so leak it deliberately.
-                        std::mem::forget(handle);
+                        *handle_slot().lock().await = Some(handle);
                     }
                     Err(e) => {
                         logging!(error, Type::Setup, "MCP server failed to start on port {port}: {e:#}");
@@ -249,4 +268,133 @@ pub fn init_mcp_server() {
             Err(e) => logging!(error, Type::Setup, "MCP config error: {e:#}"),
         }
     });
+}
+
+/// MCP status snapshot for the settings page.
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+pub struct McpStateView {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub token: String,
+    pub running: bool,
+    pub bind_addr: Option<String>,
+    pub tool_count: u32,
+    pub tools: Vec<String>,
+    pub audit_path: Option<String>,
+}
+
+/// One parsed line of the JSONL audit log.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct McpAuditEntryView {
+    /// Seconds since Unix epoch (f64 keeps the specta export a TS `number`).
+    pub ts_unix: f64,
+    pub tool: String,
+    pub args: String,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+async fn state_with(config: McpConfig) -> McpStateView {
+    let guard = handle_slot().lock().await;
+    McpStateView {
+        enabled: config.enabled,
+        host: config.host,
+        port: config.port,
+        token: config.token,
+        running: guard.is_some(),
+        bind_addr: guard.as_ref().map(|h| h.addr.to_string()),
+        tool_count: clash_verge_mcp::TOOL_NAMES.len() as u32,
+        tools: clash_verge_mcp::TOOL_NAMES.iter().map(|s| (*s).to_string()).collect(),
+        audit_path: dirs::app_home_dir()
+            .ok()
+            .map(|d| d.join("mcp-audit.jsonl").to_string_lossy().into_owned()),
+    }
+}
+
+/// Current MCP state for the settings page.
+pub async fn mcp_state() -> Result<McpStateView> {
+    let config = load_or_create_config()?;
+    Ok(state_with(config).await)
+}
+
+/// Apply enable/port changes from the settings page: persist, then restart
+/// (or stop) the server so the change takes effect without an app restart.
+pub async fn apply_mcp_config(enabled: bool, port: u16) -> Result<McpStateView> {
+    let mut config = load_or_create_config()?;
+    config.enabled = enabled;
+    config.port = port;
+    save_config(&config)?;
+
+    let mut guard = handle_slot().lock().await;
+    if let Some(handle) = guard.take() {
+        handle.stop().await;
+    }
+    if enabled {
+        match launch(config).await {
+            Ok(handle) => {
+                *guard = Some(handle);
+            }
+            Err(e) => {
+                logging!(error, Type::Setup, "MCP server failed to restart on port {port}: {e:#}");
+                return Err(e);
+            }
+        }
+    }
+    drop(guard);
+    mcp_state().await
+}
+
+/// Generate a fresh bearer token, persist it and restart the server if running.
+pub async fn regenerate_mcp_token() -> Result<McpStateView> {
+    let mut config = load_or_create_config()?;
+    config.token = clash_verge_mcp::generate_token();
+    save_config(&config)?;
+
+    let was_running = {
+        let mut guard = handle_slot().lock().await;
+        guard.take()
+    };
+    if let Some(handle) = was_running {
+        handle.stop().await;
+        let handle = launch(config).await?;
+        *handle_slot().lock().await = Some(handle);
+    }
+    mcp_state().await
+}
+
+/// Newest `lines` audit entries, oldest first.
+pub fn mcp_audit_tail(lines: usize) -> Vec<McpAuditEntryView> {
+    let Some(path) = dirs::app_home_dir().ok().map(|d| d.join("mcp-audit.jsonl")) else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    #[derive(serde::Deserialize)]
+    struct AuditLine {
+        ts_unix: u64,
+        tool: String,
+        args: String,
+        outcome: String,
+        detail: Option<String>,
+    }
+
+    let mut entries: Vec<McpAuditEntryView> = raw
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(lines)
+        .filter_map(|l| serde_json::from_str::<AuditLine>(l).ok())
+        .map(|line| McpAuditEntryView {
+            ts_unix: line.ts_unix as f64,
+            tool: line.tool,
+            args: line.args,
+            outcome: line.outcome,
+            detail: line.detail,
+        })
+        .collect();
+    entries.reverse();
+    entries
 }
