@@ -152,6 +152,39 @@
           }
         }
       }
+    },
+    "mcp": {
+      "title": "MCP 服务器",
+      "toggles": {
+        "enable": "启用 MCP 服务器"
+      },
+      "fields": {
+        "port": "监听端口",
+        "portHint": "立即生效；修改端口会重启 MCP 服务器",
+        "token": "访问令牌 (Bearer Token)",
+        "status": "运行状态",
+        "tools": "可用工具",
+        "toolsCount": "{{count}} 个工具",
+        "audit": "最近调用记录",
+        "auditEmpty": "暂无调用记录"
+      },
+      "statuses": {
+        "listening": "监听中：{{addr}}",
+        "stopped": "已停止"
+      },
+      "actions": {
+        "copy": "复制令牌",
+        "show": "显示令牌",
+        "hide": "隐藏令牌",
+        "regenerate": "重新生成令牌",
+        "refresh": "刷新"
+      },
+      "feedback": {
+        "updated": "MCP 设置已更新",
+        "invalidPort": "端口无效（1-65535）",
+        "tokenCopied": "令牌已复制",
+        "tokenRegenerated": "令牌已重新生成，请同步更新 MCP 客户端配置"
+      }
     }
   },
   "components": {

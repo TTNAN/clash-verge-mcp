@@ -152,6 +152,39 @@
           }
         }
       }
+    },
+    "mcp": {
+      "title": "MCP 伺服器",
+      "toggles": {
+        "enable": "啟用 MCP 伺服器"
+      },
+      "fields": {
+        "port": "監聽埠",
+        "portHint": "立即生效；修改監聽埠會重新啟動 MCP 伺服器",
+        "token": "存取權杖 (Bearer Token)",
+        "status": "執行狀態",
+        "tools": "可用工具",
+        "toolsCount": "{{count}} 個工具",
+        "audit": "最近呼叫記錄",
+        "auditEmpty": "暫無呼叫記錄"
+      },
+      "statuses": {
+        "listening": "監聽中：{{addr}}",
+        "stopped": "已停止"
+      },
+      "actions": {
+        "copy": "複製權杖",
+        "show": "顯示權杖",
+        "hide": "隱藏權杖",
+        "regenerate": "重新產生權杖",
+        "refresh": "重新整理"
+      },
+      "feedback": {
+        "updated": "MCP 設定已更新",
+        "invalidPort": "監聽埠無效（1-65535）",
+        "tokenCopied": "權杖已複製",
+        "tokenRegenerated": "權杖已重新產生，請同步更新 MCP 用戶端設定"
+      }
     }
   },
   "components": {

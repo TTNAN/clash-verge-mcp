@@ -60,6 +60,11 @@ const clash = {
   path: 'settings.sections.clash.title',
 } satisfies GroupDefaults
 
+const mcp = {
+  section: 'settings.sections.mcp.title',
+  path: 'settings.sections.mcp.title',
+} satisfies GroupDefaults
+
 const networkInterface = {
   section: 'settings.sections.clash.title',
   path: 'settings.sections.clash.title',
@@ -598,6 +603,15 @@ const settingsCatalog: readonly SettingEntry[] = [
       fallback: 'settings.modals.liteMode.toggles.autoEnter',
       aliases: 'delay ',
     },
+  }),
+  ...group(mcp, {
+    'settings.sections.mcp.toggles.enable':
+      'mcp server model context protocol ',
+    'settings.sections.mcp.fields.port': 'mcp port ',
+    'settings.sections.mcp.fields.token': 'mcp token bearer ',
+    'settings.sections.mcp.fields.status': 'mcp status ',
+    'settings.sections.mcp.fields.tools': 'mcp tools ',
+    'settings.sections.mcp.fields.audit': 'mcp audit log ',
   }),
   ...group(advanced, {
     'settings.components.verge.advanced.fields.exit': 'exit ',

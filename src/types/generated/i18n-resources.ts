@@ -1402,6 +1402,39 @@ export interface TranslationResources {
             open: string
           }
         }
+        mcp: {
+          actions: {
+            copy: string
+            hide: string
+            refresh: string
+            regenerate: string
+            show: string
+          }
+          feedback: {
+            invalidPort: string
+            tokenCopied: string
+            tokenRegenerated: string
+            updated: string
+          }
+          fields: {
+            audit: string
+            auditEmpty: string
+            port: string
+            portHint: string
+            status: string
+            token: string
+            tools: string
+            toolsCount: string
+          }
+          statuses: {
+            listening: string
+            stopped: string
+          }
+          title: string
+          toggles: {
+            enable: string
+          }
+        }
         proxyControl: {
           actions: {
             installService: string

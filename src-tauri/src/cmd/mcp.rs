@@ -1,0 +1,30 @@
+use super::CmdResult;
+use crate::cmd::StringifyErr as _;
+
+/// MCP settings snapshot for the settings page.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_mcp_state() -> CmdResult<crate::feat::mcp::McpStateView> {
+    crate::feat::mcp::mcp_state().await.stringify_err()
+}
+
+/// Apply enable/port changes; restarts (or stops) the server in place.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_mcp_config(enabled: bool, port: u16) -> CmdResult<crate::feat::mcp::McpStateView> {
+    crate::feat::mcp::apply_mcp_config(enabled, port).await.stringify_err()
+}
+
+/// Generate a fresh bearer token and restart the server if running.
+#[tauri::command]
+#[specta::specta]
+pub async fn regenerate_mcp_token() -> CmdResult<crate::feat::mcp::McpStateView> {
+    crate::feat::mcp::regenerate_mcp_token().await.stringify_err()
+}
+
+/// Newest `lines` audit entries (default 20), oldest first.
+#[tauri::command]
+#[specta::specta]
+pub fn get_mcp_audit_tail(lines: Option<u32>) -> CmdResult<Vec<crate::feat::mcp::McpAuditEntryView>> {
+    Ok(crate::feat::mcp::mcp_audit_tail(lines.unwrap_or(20) as usize))
+}

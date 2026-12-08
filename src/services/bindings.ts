@@ -184,6 +184,17 @@ export const commands = {
     }),
   checkMediaUnlockItem: (name: string) =>
     __TAURI_INVOKE<UnlockItem_Serialize>('check_media_unlock_item', { name }),
+  /**  MCP settings snapshot for the settings page. */
+  getMcpState: () => __TAURI_INVOKE<McpStateView>('get_mcp_state'),
+  /**  Apply enable/port changes; restarts (or stops) the server in place. */
+  setMcpConfig: (enabled: boolean, port: number) =>
+    __TAURI_INVOKE<McpStateView>('set_mcp_config', { enabled, port }),
+  /**  Generate a fresh bearer token and restart the server if running. */
+  regenerateMcpToken: () =>
+    __TAURI_INVOKE<McpStateView>('regenerate_mcp_token'),
+  /**  Newest `lines` audit entries (default 20), oldest first. */
+  getMcpAuditTail: (lines: number | null) =>
+    __TAURI_INVOKE<McpAuditEntryView[]>('get_mcp_audit_tail', { lines }),
 }
 
 /* Types */
@@ -602,6 +613,44 @@ export type LocalBackupFile = {
   path: string
   last_modified: string
   content_length: number
+}
+
+/**  One parsed line of the JSONL audit log. */
+export type McpAuditEntryView =
+  | McpAuditEntryView_Serialize
+  | McpAuditEntryView_Deserialize
+
+/**  One parsed line of the JSONL audit log. */
+export type McpAuditEntryView_Deserialize = {
+  /**  Seconds since Unix epoch (f64 keeps the specta export a TS `number`). */
+  ts_unix: number
+  tool: string
+  args: string
+  outcome: string
+  detail?: string | null
+}
+
+/**  One parsed line of the JSONL audit log. */
+export type McpAuditEntryView_Serialize = {
+  /**  Seconds since Unix epoch (f64 keeps the specta export a TS `number`). */
+  ts_unix: number
+  tool: string
+  args: string
+  outcome: string
+  detail?: string
+}
+
+/**  MCP status snapshot for the settings page. */
+export type McpStateView = {
+  enabled: boolean
+  host: string
+  port: number
+  token: string
+  running: boolean
+  bind_addr: string | null
+  tool_count: number
+  tools: string[]
+  audit_path: string | null
 }
 
 export type NetworkInterfaceView =

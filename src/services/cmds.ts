@@ -18,6 +18,8 @@ import type {
 } from './bindings'
 
 export type {
+  McpStateView,
+  McpAuditEntryView,
   RunningMode,
   RunStateView_Serialize as RunState,
   FailedOperation,
@@ -32,6 +34,22 @@ export type {
 
 export async function copyClashEnv() {
   return commands.copyClashEnv()
+}
+
+export async function getMcpState() {
+  return commands.getMcpState()
+}
+
+export async function setMcpConfig(enabled: boolean, port: number) {
+  return commands.setMcpConfig(enabled, port)
+}
+
+export async function regenerateMcpToken() {
+  return commands.regenerateMcpToken()
+}
+
+export async function getMcpAuditTail(lines: number | null) {
+  return commands.getMcpAuditTail(lines)
 }
 
 export async function getProfiles(): Promise<IProfilesConfig> {

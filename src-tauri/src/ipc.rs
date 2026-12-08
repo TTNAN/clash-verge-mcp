@@ -95,6 +95,10 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
             cmd::get_unlock_items,
             cmd::check_media_unlock,
             cmd::check_media_unlock_item,
+            cmd::get_mcp_state,
+            cmd::set_mcp_config,
+            cmd::regenerate_mcp_token,
+            cmd::get_mcp_audit_tail,
         ])
         .error_handling(tauri_specta::ErrorHandlingMode::Throw)
         .dangerously_cast_bigints_to_number()
