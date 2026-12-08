@@ -546,6 +546,8 @@ export const translationKeys = [
   'settings.sections.mcp.feedback.invalidPort',
   'settings.sections.mcp.feedback.tokenCopied',
   'settings.sections.mcp.feedback.tokenRegenerated',
+  'settings.sections.mcp.confirmRegenerate.title',
+  'settings.sections.mcp.confirmRegenerate.message',
   'settings.components.verge.basic.title',
   'settings.components.verge.basic.actions.browse',
   'settings.components.verge.basic.trayOptions.showMainWindow',

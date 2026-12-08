@@ -1410,6 +1410,10 @@ export interface TranslationResources {
             regenerate: string
             show: string
           }
+          confirmRegenerate: {
+            message: string
+            title: string
+          }
           feedback: {
             invalidPort: string
             tokenCopied: string
