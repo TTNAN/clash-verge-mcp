@@ -27,6 +27,22 @@ pub enum PendingAction {
     RefreshProfile(String),
     /// Apply a named scene: set mode and re-select nodes in every stored group.
     ApplyScene(String),
+    /// Enable/disable the OS system proxy (app settings path, persisted).
+    SetSystemProxy(bool),
+    /// Enable/disable TUN mode (needs the service / admin rights).
+    SetTunMode(bool),
+    /// Change the mixed proxy port (restarts the core; persisted).
+    SetMixedPort(u16),
+    /// Import a subscription profile from a URL.
+    ImportProfile { url: String, name: Option<String> },
+    /// Create a local profile from inline YAML.
+    CreateProfile { name: String, content: Option<String> },
+    /// Delete a profile by uid.
+    DeleteProfile(String),
+    /// Add a custom rule to the global Merge profile and apply it.
+    AddCustomRule { rule: String, position: String },
+    /// Remove a custom rule from the global Merge profile and apply it.
+    DeleteCustomRule(String),
 }
 
 impl PendingAction {
@@ -40,6 +56,21 @@ impl PendingAction {
             Self::SwitchProfile(uid) => format!("switch the active profile to {uid}"),
             Self::RefreshProfile(uid) => format!("re-fetch subscription profile {uid} from its URL"),
             Self::ApplyScene(name) => format!("apply scene {name}: set its mode and re-select its stored nodes"),
+            Self::SetSystemProxy(enabled) => {
+                format!("{} the OS system proxy", if *enabled { "enable" } else { "disable" })
+            }
+            Self::SetTunMode(enabled) => format!(
+                "{} TUN mode (needs the service / admin rights)",
+                if *enabled { "enable" } else { "disable" }
+            ),
+            Self::SetMixedPort(port) => format!("set the mixed proxy port to {port} (restarts the core)"),
+            Self::ImportProfile { url, .. } => format!("import a subscription profile from {url}"),
+            Self::CreateProfile { name, .. } => format!("create a local profile named {name}"),
+            Self::DeleteProfile(uid) => format!("delete profile {uid}"),
+            Self::AddCustomRule { rule, position } => {
+                format!("add custom rule {rule} at the {position} of the ruleset")
+            }
+            Self::DeleteCustomRule(rule) => format!("delete custom rule {rule}"),
         }
     }
 }

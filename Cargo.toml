@@ -17,6 +17,7 @@ members = [
   "crates/clash-verge-profile",
   "crates/clash-verge-backup-archive",
   "crates/clash-verge-mcp",
+  "crates/clash-verge-cli",
 ]
 resolver = "2"
 

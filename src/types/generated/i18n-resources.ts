@@ -718,6 +718,26 @@ export interface TranslationResources {
         }
       }
       page: {
+        custom: {
+          appendSection: string
+          description: string
+          empty: string
+          form: {
+            add: string
+            content: string
+            contentRequired: string
+            duplicate: string
+            first: string
+            invalidRule: string
+            last: string
+            policy: string
+            position: string
+            type: string
+          }
+          prependSection: string
+          title: string
+          trigger: string
+        }
         provider: {
           actions: {
             update: string

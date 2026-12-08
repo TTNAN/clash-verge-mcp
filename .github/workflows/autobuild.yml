@@ -208,6 +208,21 @@ jobs:
           tauriScript: pnpm
           args: --target ${{ matrix.target }}
 
+      - name: Build and stage the standalone CLI
+        shell: bash
+        run: |
+          cargo build --release -p clash-verge-cli --target ${{ matrix.target }}
+          EXT=""; [[ "${{ matrix.os }}" == "windows-latest" ]] && EXT=".exe"
+          cp "target/${{ matrix.target }}/release/clash-verge-cli${EXT}" "clash-verge-cli-${{ matrix.target }}${EXT}"
+
+      - name: Upload the CLI to the release
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          files: clash-verge-cli-${{ matrix.target }}*
+
   autobuild-arm-linux:
     name: Autobuild ARM Linux
     needs: [check_commit, update_tag]

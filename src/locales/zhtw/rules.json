@@ -8,7 +8,27 @@
         "update": "更新"
       }
     },
-    "title": "規則"
+    "title": "規則",
+    "custom": {
+      "trigger": "自訂規則",
+      "title": "自訂規則",
+      "description": "自訂規則寫入全域合併配置（Merge），對所有訂閱生效：置頂規則在訂閱規則之前比對，置底規則在之後比對。",
+      "prependSection": "置頂規則（最高優先級）",
+      "appendSection": "置底規則（兜底之前）",
+      "empty": "還沒有自訂規則",
+      "form": {
+        "type": "類型",
+        "content": "內容",
+        "policy": "策略",
+        "position": "位置",
+        "first": "置頂",
+        "last": "置底",
+        "add": "新增規則",
+        "contentRequired": "請填寫規則內容",
+        "invalidRule": "規則無效",
+        "duplicate": "規則已存在"
+      }
+    }
   },
   "feedback": {
     "notifications": {

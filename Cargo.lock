@@ -1200,6 +1200,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "clash-verge-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clash-verge-mcp",
+ "reqwest 0.13.5",
+ "rmcp",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "clash-verge-config-render"
 version = "0.1.0"
 dependencies = [
