@@ -172,42 +172,50 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
             let scene = scenes
                 .get(name)
                 .ok_or_else(|| anyhow::anyhow!("scene not found: {name}"))?;
+            let proxies = core.proxies().await?;
+            let all = proxies.get("proxies").cloned().unwrap_or_else(|| json!({}));
+            // Fail fast: validate every group and node before changing anything.
+            for (group, node) in &scene.selections {
+                let info = &all[group];
+                anyhow::ensure!(!info.is_null(), "group no longer exists: {group}");
+                let members = info.get("all").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+                anyhow::ensure!(
+                    members.iter().any(|m| m.as_str() == Some(node)),
+                    "node {node} is no longer in group {group}"
+                );
+            }
+            // Snapshot current mode and selections for rollback on mid-failure.
+            let prior_mode = core
+                .base_config()
+                .await
+                .ok()
+                .and_then(|c| c.get("mode").and_then(|m| m.as_str()).map(str::to_string));
+            let mut prior_selections: Vec<(String, String)> = Vec::new();
+            for group in scene.selections.keys() {
+                if let Some(current) = all[group].get("now").and_then(|v| v.as_str()) {
+                    prior_selections.push((group.clone(), current.to_string()));
+                }
+            }
             let mut steps = serde_json::Map::new();
             if let Some(mode) = &scene.mode {
-                match &state.verge {
-                    Some(verge) => verge.change_mode(mode).await?,
-                    None => core.patch_base_config(json!({ "mode": mode })).await?,
+                if let Err(e) = match &state.verge {
+                    Some(verge) => verge.change_mode(mode).await,
+                    None => core.patch_base_config(json!({ "mode": mode })).await,
+                } {
+                    rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
+                    anyhow::bail!("failed to set mode {mode}: {e:#}; rolled back");
                 }
                 steps.insert("mode".into(), json!(mode));
             }
-            let proxies = core.proxies().await?;
-            let all = proxies.get("proxies").cloned().unwrap_or_else(|| json!({}));
             let mut restored = serde_json::Map::new();
-            let mut skipped = serde_json::Map::new();
             for (group, node) in &scene.selections {
-                let info = &all[group];
-                if info.is_null() {
-                    skipped.insert(group.clone(), json!("group no longer exists"));
-                    continue;
+                if let Err(e) = core.select_node(group, node).await {
+                    rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
+                    anyhow::bail!("failed to select {node} in {group}: {e:#}; rolled back");
                 }
-                let members = info.get("all").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-                if !members.iter().any(|m| m.as_str() == Some(node)) {
-                    skipped.insert(group.clone(), json!(format!("node {node} is no longer in the group")));
-                    continue;
-                }
-                match core.select_node(group, node).await {
-                    Ok(()) => {
-                        restored.insert(group.clone(), json!(node));
-                    }
-                    Err(e) => {
-                        skipped.insert(group.clone(), json!(e.to_string()));
-                    }
-                }
+                restored.insert(group.clone(), json!(node));
             }
             steps.insert("selections_restored".into(), json!(restored));
-            if !skipped.is_empty() {
-                steps.insert("selections_skipped".into(), json!(skipped));
-            }
             Ok(json!({ "executed": action.describe(), "steps": steps }))
         }
         PendingAction::RefreshProfile(uid) => {
@@ -255,29 +263,74 @@ async fn guarded_mode_change(state: &SharedState, mode: &str) -> Result<serde_js
     }
 }
 
+/// Restore prior group selections and mode after a partial scene apply.
+async fn rollback_scene(
+    core: &Arc<dyn CoreApi>,
+    verge: &Option<Arc<dyn VergeApi>>,
+    prior_selections: &[(String, String)],
+    prior_mode: Option<&str>,
+) {
+    for (group, node) in prior_selections {
+        let _ = core.select_node(group, node).await;
+    }
+    if let Some(mode) = prior_mode {
+        match verge {
+            Some(verge) => {
+                let _ = verge.change_mode(mode).await;
+            }
+            None => {
+                let _ = core.patch_base_config(json!({ "mode": mode })).await;
+            }
+        }
+    }
+}
+
 async fn guarded_patch(core: &Arc<dyn CoreApi>, patch: serde_json::Value) -> Result<serde_json::Value> {
     let snapshot = core.base_config().await?;
+    let keys: Vec<String> = patch
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    // Rollback restores only the keys this patch touches, not the whole config.
+    let mut restore = serde_json::Map::new();
+    for key in &keys {
+        restore.insert(
+            key.clone(),
+            snapshot.get(key).cloned().unwrap_or(serde_json::Value::Null),
+        );
+    }
+    let restore = serde_json::Value::Object(restore);
+    let rollback_note = |rb: Result<()>| match rb {
+        Ok(()) => "restored patched keys".to_string(),
+        Err(e) => format!("FAILED: {e:#}"),
+    };
+
     core.patch_base_config(patch.clone()).await?;
+
+    // Some cores silently drop unknown keys; verify the patch actually landed.
+    let applied = core.base_config().await.unwrap_or(serde_json::Value::Null);
+    let missed: Vec<&String> = keys.iter().filter(|k| applied.get(*k) != patch.get(*k)).collect();
+    if !missed.is_empty() {
+        let rollback = core.patch_base_config(restore.clone()).await;
+        let healthy = core.version().await.is_ok();
+        anyhow::bail!(
+            "core did not apply keys {missed:?}; rollback: {}, core healthy after rollback: {healthy}",
+            rollback_note(rollback)
+        );
+    }
+
     match core.version().await {
         Ok(_) => {
-            let mode = core
-                .base_config()
-                .await
-                .ok()
-                .and_then(|c| c.get("mode").cloned())
-                .unwrap_or(serde_json::Value::Null);
+            let mode = applied.get("mode").cloned().unwrap_or(serde_json::Value::Null);
             Ok(json!({ "ok": true, "mode": mode, "rolled_back": false }))
         }
         Err(health) => {
-            let rollback = core.patch_base_config(snapshot).await;
+            let rollback = core.patch_base_config(restore).await;
             let healthy = core.version().await.is_ok();
             anyhow::bail!(
                 "health check failed after applying config ({health:#}); \
                  rollback: {}, core healthy after rollback: {healthy}",
-                match rollback {
-                    Ok(()) => "restored previous config".to_string(),
-                    Err(e) => format!("FAILED: {e:#}"),
-                }
+                rollback_note(rollback)
             )
         }
     }
@@ -833,7 +886,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Apply a saved scene: set its mode and re-select its stored nodes in each group (skips groups/nodes that no longer exist). Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Apply a saved scene atomically: validates every stored group/node first, then sets its mode and re-selects its nodes; rolls back on any failure. Returns a single-use confirmation token; call confirm_action with it to execute."
     )]
     async fn apply_scene(&self, Parameters(req): Parameters<SceneNameRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
