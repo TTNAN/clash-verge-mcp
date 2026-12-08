@@ -42,12 +42,6 @@ try {
   )
   if (check) {
     if (!formatted.equals(fs.readFileSync(BINDINGS))) {
-      fs.writeFileSync('/tmp/generated-bindings.ts', formatted)
-      try {
-        execFileSync('diff', ['-u', BINDINGS, '/tmp/generated-bindings.ts'], {
-          stdio: 'inherit',
-        })
-      } catch {}
       console.error(
         'IPC bindings are out of date. Run pnpm gen:contract and commit the generated file.',
       )
