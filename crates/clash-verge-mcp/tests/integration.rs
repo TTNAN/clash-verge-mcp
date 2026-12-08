@@ -126,6 +126,7 @@ impl CoreApi for MockCore {
 
 struct MockVerge {
     current: Mutex<String>,
+    modes: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -166,6 +167,11 @@ impl VergeApi for MockVerge {
         }
         *self.current.lock().expect("verge lock") = uid.to_string();
         Ok(json!({ "switched": uid }))
+    }
+
+    async fn change_mode(&self, mode: &str) -> Result<()> {
+        self.modes.lock().expect("modes lock").push(mode.to_string());
+        Ok(())
     }
 }
 
@@ -381,6 +387,7 @@ async fn confirmation_gate_executes_once_and_rolls_back_unhealthy_writes() {
         core.clone(),
         Some(Arc::new(MockVerge {
             current: Mutex::new("sub-a".to_string()),
+            modes: Mutex::new(Vec::new()),
         })),
         mock_config("secret"),
         Some(&audit_path),
@@ -796,4 +803,93 @@ async fn oauth_full_flow() {
 
     server.stop().await;
     let _ = std::fs::remove_dir_all(&audit_dir);
+}
+
+#[tokio::test]
+async fn switch_mode_uses_app_consistent_path() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let core = Arc::new(MockCore::default());
+    *core.mode.lock().expect("mode lock") = "rule".to_string();
+    let verge = Arc::new(MockVerge {
+        current: Mutex::new("sub-a".to_string()),
+        modes: Mutex::new(Vec::new()),
+    });
+    let server = start(core, Some(verge.clone()), mock_config("secret"), None)
+        .await
+        .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("switch_mode")
+                .with_arguments(json!({ "mode": "global" }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("switch_mode");
+    assert_eq!(result.is_error, Some(false), "switch failed: {:?}", result.content);
+    let text = result
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text");
+    assert!(
+        text.contains("\"persisted\":true") || text.contains("\"persisted\": true"),
+        "app path not used: {text}"
+    );
+    assert_eq!(
+        verge.modes.lock().expect("modes lock").as_slice(),
+        &["global".to_string()],
+        "verge.change_mode must be called exactly once"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn switch_mode_rolls_back_via_app_when_core_unhealthy() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let core = Arc::new(MockCore::default());
+    *core.mode.lock().expect("mode lock") = "rule".to_string();
+    *core.fail_health_check.lock().expect("health lock") = true;
+    let verge = Arc::new(MockVerge {
+        current: Mutex::new("sub-a".to_string()),
+        modes: Mutex::new(Vec::new()),
+    });
+    let server = start(core, Some(verge.clone()), mock_config("secret"), None)
+        .await
+        .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("switch_mode")
+                .with_arguments(json!({ "mode": "global" }).as_object().expect("object").clone()),
+        )
+        .await;
+    match &result {
+        Err(e) => assert!(e.to_string().contains("health check failed"), "unexpected error: {e}"),
+        Ok(r) => assert_eq!(r.is_error, Some(true), "must fail when core is unhealthy"),
+    }
+    assert_eq!(
+        verge.modes.lock().expect("modes lock").as_slice(),
+        &["global".to_string(), "rule".to_string()],
+        "rollback must restore the previous mode through the app path"
+    );
+    server.stop().await;
 }

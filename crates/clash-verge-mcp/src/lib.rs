@@ -183,6 +183,9 @@ pub trait VergeApi: Send + Sync + 'static {
     async fn profile_content(&self, uid: &str) -> Result<String>;
     /// Re-fetch a subscription profile from its URL and re-render if active.
     async fn refresh_profile(&self, uid: &str) -> Result<serde_json::Value>;
+    /// Change the outbound mode the app-consistent way: patch the core,
+    /// persist the mode to the clash config, and notify the frontend/tray.
+    async fn change_mode(&self, mode: &str) -> Result<()>;
 }
 
 /// Handle to a running MCP server instance.

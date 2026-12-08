@@ -174,7 +174,10 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
                 .ok_or_else(|| anyhow::anyhow!("scene not found: {name}"))?;
             let mut steps = serde_json::Map::new();
             if let Some(mode) = &scene.mode {
-                core.patch_base_config(json!({ "mode": mode })).await?;
+                match &state.verge {
+                    Some(verge) => verge.change_mode(mode).await?,
+                    None => core.patch_base_config(json!({ "mode": mode })).await?,
+                }
                 steps.insert("mode".into(), json!(mode));
             }
             let proxies = core.proxies().await?;
@@ -219,6 +222,39 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
 }
 
 /// Snapshot → apply → health-check → rollback on failure.
+/// Switch the outbound mode, keeping the core, the persisted clash config and
+/// the frontend in sync. Falls back to a core-only guarded patch when no
+/// app-level bridge is available (headless/testing).
+async fn guarded_mode_change(state: &SharedState, mode: &str) -> Result<serde_json::Value> {
+    let Some(verge) = &state.verge else {
+        return guarded_patch(&state.core, json!({ "mode": mode })).await;
+    };
+    let old_mode = state
+        .core
+        .base_config()
+        .await
+        .ok()
+        .and_then(|c| c.get("mode").and_then(|m| m.as_str()).map(str::to_string))
+        .filter(|m| !m.is_empty());
+    verge.change_mode(mode).await?;
+    match state.core.version().await {
+        Ok(_) => Ok(json!({ "ok": true, "mode": mode, "persisted": true, "rolled_back": false })),
+        Err(health) => {
+            let rollback = match &old_mode {
+                Some(old) => match verge.change_mode(old).await {
+                    Ok(()) => format!("restored previous mode {old}"),
+                    Err(e) => format!("FAILED: {e:#}"),
+                },
+                None => "skipped (previous mode unknown)".to_string(),
+            };
+            let healthy = state.core.version().await.is_ok();
+            anyhow::bail!(
+                "health check failed after switching mode ({health:#});                  rollback: {rollback}, core healthy after rollback: {healthy}"
+            )
+        }
+    }
+}
+
 async fn guarded_patch(core: &Arc<dyn CoreApi>, patch: serde_json::Value) -> Result<serde_json::Value> {
     let snapshot = core.base_config().await?;
     core.patch_base_config(patch.clone()).await?;
@@ -347,7 +383,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Switch the core outbound mode (rule | global | direct). Applied with snapshot + health check; automatically rolled back if the core fails to stay healthy."
+        description = "Switch the outbound mode (rule | global | direct). Syncs the core, the persisted clash config and the GUI; rolled back everywhere if the core fails to stay healthy."
     )]
     async fn switch_mode(&self, Parameters(req): Parameters<SwitchModeRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "mode": req.mode }).to_string();
@@ -359,7 +395,7 @@ impl ClashVergeMcp {
                 req.mode
             ));
         }
-        match guarded_patch(&self.state.core, json!({ "mode": mode })).await {
+        match guarded_mode_change(&self.state, &mode).await {
             Ok(value) => {
                 self.state.audit("switch_mode", &args, "ok", None);
                 ok(value)
