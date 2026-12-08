@@ -21,6 +21,8 @@ pub enum PendingAction {
     FlushDns,
     /// Restart the core: every connection drops.
     RestartCore,
+    /// Switch the active profile (app-level re-render + core reload).
+    SwitchProfile(String),
 }
 
 impl PendingAction {
@@ -31,6 +33,7 @@ impl PendingAction {
             Self::FlushFakeip => "flush the fake-ip cache (active connections re-resolve DNS)".to_string(),
             Self::FlushDns => "flush the DNS cache".to_string(),
             Self::RestartCore => "restart the core (every connection drops)".to_string(),
+            Self::SwitchProfile(uid) => format!("switch the active profile to {uid}"),
         }
     }
 }

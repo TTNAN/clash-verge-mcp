@@ -8,9 +8,9 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result};
 use clash_verge_logging::{Type, logging};
-use clash_verge_mcp::{CoreApi, McpConfig};
+use clash_verge_mcp::{CoreApi, McpConfig, VergeApi};
 
-use crate::{core::handle::Handle, process::AsyncHandler, utils::dirs};
+use crate::{config::Config, core::handle::Handle, process::AsyncHandler, utils::dirs};
 
 /// Bridges the MCP crate's core-facing trait onto the running Mihomo core.
 struct MihomoCoreApi;
@@ -113,6 +113,24 @@ impl CoreApi for MihomoCoreApi {
     }
 }
 
+/// Bridges the MCP crate's app-level trait onto Verge's own state/commands.
+struct VergeAppApi;
+
+#[async_trait::async_trait]
+impl VergeApi for VergeAppApi {
+    async fn profiles(&self) -> Result<serde_json::Value> {
+        let profiles = Config::profiles().await.data_arc();
+        Ok(serde_json::to_value(&*profiles)?)
+    }
+
+    async fn switch_profile(&self, uid: &str) -> Result<serde_json::Value> {
+        let outcome = crate::cmd::profile::patch_profiles_config_by_profile_index(uid.into())
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(serde_json::to_value(outcome)?)
+    }
+}
+
 fn config_path() -> Result<PathBuf> {
     Ok(dirs::app_home_dir()?.join("mcp.json"))
 }
@@ -138,7 +156,14 @@ pub fn init_mcp_server() {
             Ok(config) if config.enabled => {
                 let port = config.port;
                 let audit_path = dirs::app_home_dir().ok().map(|dir| dir.join("mcp-audit.jsonl"));
-                match clash_verge_mcp::start(Arc::new(MihomoCoreApi), config, audit_path.as_deref()).await {
+                match clash_verge_mcp::start(
+                    Arc::new(MihomoCoreApi),
+                    Some(Arc::new(VergeAppApi)),
+                    config,
+                    audit_path.as_deref(),
+                )
+                .await
+                {
                     Ok(handle) => {
                         logging!(
                             info,

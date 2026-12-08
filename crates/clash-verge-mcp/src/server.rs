@@ -16,13 +16,14 @@ use rmcp::{
 };
 use serde_json::json;
 
-use crate::{AuditLog, ConfirmationStore, CoreApi, PendingAction};
+use crate::{AuditLog, ConfirmationStore, CoreApi, PendingAction, VergeApi};
 
 const VALID_MODES: [&str; 3] = ["rule", "global", "direct"];
 
 /// State shared by every MCP session on this server.
 pub struct SharedState {
     pub core: Arc<dyn CoreApi>,
+    pub verge: Option<Arc<dyn VergeApi>>,
     pub confirmations: ConfirmationStore,
     pub audit: Option<AuditLog>,
     pub require_confirmation: bool,
@@ -74,6 +75,12 @@ pub struct ProviderRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SwitchProfileRequest {
+    /// Profile uid from list_profiles
+    pub uid: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ConfirmRequest {
     /// Single-use confirmation token returned by a destructive tool call
     pub token: String,
@@ -101,14 +108,38 @@ fn err(message: impl Into<String>) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::error(vec![ContentBlock::text(message.into())]))
 }
 
-/// Execute a pending destructive action against the core.
-async fn execute_action(core: &Arc<dyn CoreApi>, action: &PendingAction) -> Result<()> {
+/// Execute a pending destructive action against the core (or the app).
+async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<serde_json::Value> {
+    let core = &state.core;
     match action {
-        PendingAction::CloseAllConnections => core.close_all_connections().await,
-        PendingAction::CloseConnection(id) => core.close_connection(id).await,
-        PendingAction::FlushFakeip => core.flush_fakeip().await,
-        PendingAction::FlushDns => core.flush_dns().await,
-        PendingAction::RestartCore => core.restart().await,
+        PendingAction::CloseAllConnections => {
+            core.close_all_connections().await?;
+            Ok(json!({ "executed": action.describe() }))
+        }
+        PendingAction::CloseConnection(id) => {
+            core.close_connection(id).await?;
+            Ok(json!({ "executed": action.describe() }))
+        }
+        PendingAction::FlushFakeip => {
+            core.flush_fakeip().await?;
+            Ok(json!({ "executed": action.describe() }))
+        }
+        PendingAction::FlushDns => {
+            core.flush_dns().await?;
+            Ok(json!({ "executed": action.describe() }))
+        }
+        PendingAction::RestartCore => {
+            core.restart().await?;
+            Ok(json!({ "executed": action.describe() }))
+        }
+        PendingAction::SwitchProfile(uid) => {
+            let verge = state
+                .verge
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("app-level tools are not available in this build"))?;
+            let outcome = verge.switch_profile(uid).await?;
+            Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
     }
 }
 
@@ -155,11 +186,11 @@ impl ClashVergeMcp {
     async fn gated(&self, tool: &str, args: &str, action: PendingAction) -> Result<CallToolResult, McpError> {
         self.state.audit(tool, args, "requested", None);
         if !self.state.require_confirmation {
-            return match execute_action(&self.state.core, &action).await {
-                Ok(()) => {
+            return match execute_action(&self.state, &action).await {
+                Ok(value) => {
                     self.state
                         .audit(tool, args, "ok", Some("without confirmation (disabled)"));
-                    ok(json!({ "ok": true, "executed": action.describe() }))
+                    ok(json!({ "ok": true, "result": value }))
                 }
                 Err(e) => {
                     self.state.audit(tool, args, "error", Some(&e.to_string()));
@@ -474,6 +505,36 @@ impl ClashVergeMcp {
     }
 
     #[tool(
+        description = "List Clash Verge profiles (subscriptions) with their uids, names, update times and which one is active"
+    )]
+    async fn list_profiles(&self) -> Result<CallToolResult, McpError> {
+        let Some(verge) = self.state.verge.clone() else {
+            return err("app-level tools are not available in this build");
+        };
+        self.read("list_profiles", "{}", async move { verge.profiles().await })
+            .await
+    }
+
+    #[tool(
+        description = "Switch the active Clash Verge profile by uid (re-renders config and reloads the core). Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn switch_profile(
+        &self,
+        Parameters(req): Parameters<SwitchProfileRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "uid": req.uid }).to_string();
+        if req.uid.trim().is_empty() {
+            self.state.audit("switch_profile", &args, "rejected", Some("empty uid"));
+            return err("profile uid must not be empty");
+        }
+        if self.state.verge.is_none() {
+            return err("app-level tools are not available in this build");
+        }
+        let action = PendingAction::SwitchProfile(req.uid.trim().to_string());
+        self.gated("switch_profile", &args, action).await
+    }
+
+    #[tool(
         description = "Execute a destructive action previously registered by a destructive tool, using its single-use confirmation token."
     )]
     async fn confirm_action(&self, Parameters(req): Parameters<ConfirmRequest>) -> Result<CallToolResult, McpError> {
@@ -487,10 +548,10 @@ impl ClashVergeMcp {
             return err("unknown, already used or expired confirmation token");
         };
         let description = action.describe();
-        match execute_action(&self.state.core, &action).await {
-            Ok(()) => {
+        match execute_action(&self.state, &action).await {
+            Ok(value) => {
                 self.state.audit("confirm_action", &description, "ok", None);
-                ok(json!({ "ok": true, "executed": description }))
+                ok(json!({ "ok": true, "result": value }))
             }
             Err(e) => {
                 self.state
