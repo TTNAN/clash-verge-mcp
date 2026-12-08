@@ -91,13 +91,10 @@ pub struct McpConfig {
     #[serde(default)]
     pub scenes_path: Option<std::path::PathBuf>,
     /// Serve OAuth 2.1 endpoints (DCR + consent + token) so cloud clients
-    /// such as ChatGPT workspace connectors can sign in. Defaults to true.
-    #[serde(default = "default_oauth_enabled")]
+    /// such as ChatGPT workspace connectors can sign in. Defaults to false;
+    /// enable it only when a cloud client actually needs it.
+    #[serde(default)]
     pub oauth_enabled: bool,
-}
-
-const fn default_oauth_enabled() -> bool {
-    true
 }
 
 impl Default for McpConfig {
@@ -110,7 +107,7 @@ impl Default for McpConfig {
             require_confirmation: true,
             scenes_path: None,
             confirmation_ttl_secs: 120,
-            oauth_enabled: true,
+            oauth_enabled: false,
         }
     }
 }
@@ -247,12 +244,14 @@ pub async fn start(
         StreamableHttpServerConfig::default().with_cancellation_token(shutdown.child_token()),
     );
 
-    let oauth = oauth::OAuthServer::load(audit.map(|p| p.with_file_name("oauth.json")).as_deref())
+    let mut oauth = oauth::OAuthServer::load(audit.map(|p| p.with_file_name("oauth.json")).as_deref())
         .context("load OAuth state")?;
+    let static_token = Arc::<str>::from(config.token.as_str());
+    oauth.set_expected_token(Arc::clone(&static_token));
     let oauth = Arc::new(oauth);
 
     let auth_state = auth::AuthState {
-        token: Arc::from(config.token.as_str()),
+        token: static_token,
         oauth: Arc::clone(&oauth),
     };
     let router = Router::new()

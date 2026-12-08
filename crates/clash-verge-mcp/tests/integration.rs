@@ -256,6 +256,12 @@ async fn tools_roundtrip_over_mcp() {
     for expected in ["get_version", "get_proxies", "get_mode", "switch_mode"] {
         assert!(names.contains(&expected.to_string()), "missing tool {expected}");
     }
+    // TOOL_NAMES (status surfaces) must never drift from the registered tools.
+    let mut declared: Vec<String> = clash_verge_mcp::TOOL_NAMES.iter().map(|s| (*s).to_string()).collect();
+    let mut actual = names.clone();
+    declared.sort();
+    actual.sort();
+    assert_eq!(declared, actual, "TOOL_NAMES drifted from the registered tools");
 
     let version = client
         .call_tool(CallToolRequestParams::new("get_version"))
@@ -697,8 +703,24 @@ async fn oauth_full_flow() {
         .expect("register json");
     let client_id = reg["client_id"].as_str().expect("client_id").to_string();
 
-    // Consent POST with the RFC 7636 appendix-B verifier/challenge pair.
-    let auth = client
+    // Consent: GET the form first to obtain the single-use CSRF token.
+    let page = client
+        .get(format!("{base}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2Flocalhost%3A8765%2Fcallback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=xyz"))
+        .send()
+        .await
+        .expect("consent page")
+        .text()
+        .await
+        .expect("consent html");
+    let csrf = page
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("csrf token in consent page")
+        .to_string();
+
+    // Approval without the static token must be rejected.
+    let no_token = client
         .post(format!("{base}/oauth/authorize"))
         .form(&[
             ("client_id", client_id.as_str()),
@@ -708,6 +730,72 @@ async fn oauth_full_flow() {
             ("code_challenge_method", "S256"),
             ("state", "xyz"),
             ("decision", "approve"),
+            ("csrf", csrf.as_str()),
+        ])
+        .send()
+        .await
+        .expect("authorize without token");
+    assert_eq!(no_token.status(), 400, "consent without static token must fail");
+
+    // The spent CSRF token is single-use; fetch a fresh form.
+    let page = client
+        .get(format!("{base}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2Flocalhost%3A8765%2Fcallback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=xyz"))
+        .send()
+        .await
+        .expect("consent page 2")
+        .text()
+        .await
+        .expect("consent html 2");
+    let csrf = page
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("csrf token 2")
+        .to_string();
+
+    // Approval with a wrong token must be rejected.
+    let wrong_token = client
+        .post(format!("{base}/oauth/authorize"))
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://localhost:8765/callback"),
+            ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"),
+            ("state", "xyz"),
+            ("decision", "approve"),
+            ("csrf", csrf.as_str()),
+            ("token", "not-the-token"),
+        ])
+        .send()
+        .await
+        .expect("authorize wrong token");
+    assert_eq!(wrong_token.status(), 400, "wrong static token must fail");
+
+    // Fresh CSRF, correct token: the RFC 7636 appendix-B verifier/challenge pair.
+    let page = client
+        .get(format!("{base}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=http%3A%2F%2Flocalhost%3A8765%2Fcallback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=xyz"))
+        .send()
+        .await
+        .expect("consent page 3")
+        .text()
+        .await
+        .expect("consent html 3");
+    let csrf = page
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("csrf token 3")
+        .to_string();
+    let auth = client
+        .post(format!("{base}/oauth/authorize"))
+        .header("origin", &base)
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://localhost:8765/callback"),
+            ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"),
+            ("state", "xyz"),
+            ("decision", "approve"),
+            ("csrf", csrf.as_str()),
+            ("token", "static-token"),
         ])
         .send()
         .await
@@ -746,6 +834,7 @@ async fn oauth_full_flow() {
         .expect("token json");
     let access = tok["access_token"].as_str().expect("access token").to_string();
     let refresh = tok["refresh_token"].as_str().expect("refresh token").to_string();
+    assert_eq!(tok["expires_in"].as_u64(), Some(3600));
 
     // OAuth token unlocks the protected routes; garbage does not.
     let ok = client
@@ -891,5 +980,43 @@ async fn switch_mode_rolls_back_via_app_when_core_unhealthy() {
         &["global".to_string(), "rule".to_string()],
         "rollback must restore the previous mode through the app path"
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn register_rejects_dangerous_redirect_uris() {
+    let server = start(Arc::new(MockCore::default()), None, mock_config("static-token"), None)
+        .await
+        .expect("server starts");
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::new();
+
+    // Plain http on a public host is rejected.
+    let bad = client
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({ "redirect_uris": ["http://evil.example.com/callback"] }))
+        .send()
+        .await
+        .expect("register bad");
+    assert_eq!(bad.status(), 400);
+
+    // https on any host and http on loopback are accepted.
+    for uri in [
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        "http://localhost:8765/callback",
+        "http://127.0.0.1:8765/callback",
+    ] {
+        let ok = client
+            .post(format!("{base}/oauth/register"))
+            .json(&json!({ "redirect_uris": [uri] }))
+            .send()
+            .await
+            .expect("register ok");
+        assert!(
+            ok.status().is_success(),
+            "{uri} should be accepted, got {}",
+            ok.status()
+        );
+    }
     server.stop().await;
 }

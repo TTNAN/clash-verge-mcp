@@ -55,7 +55,7 @@
 | `enabled` / `port` | 启用开关与监听端口（对应设置页） |
 | `token` | Bearer 令牌（设置页可重新生成） |
 | `require_confirmation` | 破坏性操作是否需要确认令牌（默认开） |
-| `oauth_enabled` | 是否提供 OAuth 2.1 端点（默认开） |
+| `oauth_enabled` | 是否提供 OAuth 2.1 端点（默认关，仅当接入 ChatGPT 等云端客户端时改为 `true`） |
 
 ## 客户端接入
 
@@ -78,7 +78,7 @@
 | 客户端 | 接入方式 |
 | :--- | :--- |
 | Claude.ai（网页/桌面/手机） | cloudflared 隧道 + 自定义 Connector，认证选 API Key 请求头（Bearer 令牌），Free 及以上套餐均可 |
-| ChatGPT（Business/Enterprise/Edu） | cloudflared 隧道 + 自定义 MCP Connector，认证选 OAuth，授权页粘贴本地令牌一次即可 |
+| ChatGPT（Business/Enterprise/Edu） | 先在 mcp.json 设 `"oauth_enabled": true`，再 cloudflared 隧道 + 自定义 MCP Connector，认证选 OAuth，授权页粘贴本地令牌一次即可 |
 
 ## 安全说明
 
