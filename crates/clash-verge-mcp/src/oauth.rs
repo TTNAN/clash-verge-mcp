@@ -409,6 +409,8 @@ pub struct AuthorizeForm {
     redirect_uri: Option<String>,
     state: Option<String>,
     code_challenge: Option<String>,
+    /// Accepted for forward compatibility; all tokens carry full scope.
+    #[allow(dead_code)]
     scope: Option<String>,
 }
 
