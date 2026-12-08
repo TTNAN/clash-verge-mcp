@@ -228,6 +228,7 @@ pub async fn start(
     let shared = server::SharedState {
         core,
         verge,
+        mode_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         confirmations: ConfirmationStore::default(),
         audit: audit_log,
         scenes: config.scenes_path.clone().map(SceneStore::new),

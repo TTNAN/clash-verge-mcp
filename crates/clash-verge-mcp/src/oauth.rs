@@ -79,6 +79,10 @@ struct OAuthStore {
     access_tokens: HashMap<String, TokenRecord>,
     #[serde(default)]
     refresh_records: HashMap<String, RefreshRecord>,
+    /// SHA-256 of the static token the stored OAuth tokens were issued under.
+    /// A mismatch on load revokes everything (manual mcp.json edits included).
+    #[serde(default)]
+    token_fingerprint: String,
 }
 
 /// Shared OAuth state; persisted as JSON after every mutation.
@@ -112,19 +116,28 @@ impl OAuthServer {
         Ok(server)
     }
 
-    /// Arm the consent gate with the local static bearer token.
+    /// Arm the consent gate with the local static bearer token. When the token
+    /// differs from the one the persisted OAuth state was issued under, every
+    /// stored code and token is revoked.
     pub fn set_expected_token(&mut self, token: std::sync::Arc<str>) {
-        self.expected_token = Some(token);
-    }
-
-    /// Drop every code and token (used when the static token is regenerated).
-    pub fn revoke_all(&self) {
-        if let Ok(mut store) = self.store.lock() {
-            store.codes.clear();
-            store.access_tokens.clear();
-            store.refresh_records.clear();
+        let fingerprint = URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()));
+        let revoked = if let Ok(mut store) = self.store.lock() {
+            if store.token_fingerprint != fingerprint {
+                store.codes.clear();
+                store.access_tokens.clear();
+                store.refresh_records.clear();
+                store.token_fingerprint = fingerprint;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if revoked {
+            self.persist();
         }
-        self.persist();
+        self.expected_token = Some(token);
     }
 
     /// Remove expired codes and tokens.
@@ -546,7 +559,15 @@ pub async fn authorize_get(
         }
     };
     let csrf = oauth.new_csrf();
-    Html(consent_page(&q, &client_name, &csrf)).into_response()
+    // The consent page collects the local token: never allow it to be framed.
+    (
+        [
+            (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        Html(consent_page(&q, &client_name, &csrf)),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -594,6 +615,17 @@ pub async fn authorize_post(
     let (Some(client_id), Some(redirect_uri)) = (&form.client_id, &form.redirect_uri) else {
         return oauth_error("invalid_request", "missing client_id or redirect_uri");
     };
+    // Never redirect to a URI the client did not register (deny path included).
+    {
+        let Ok(store) = oauth.store.lock() else {
+            return oauth_error("server_error", "store unavailable");
+        };
+        match store.clients.get(client_id) {
+            Some(c) if c.redirect_uris.iter().any(|u| u == redirect_uri) => {}
+            Some(_) => return oauth_error("invalid_request", "redirect_uri not registered"),
+            None => return oauth_error("invalid_request", "unknown client_id"),
+        }
+    }
     if form.decision.as_deref() != Some("approve") {
         return redirect_with(redirect_uri, &[("error", "access_denied")], form.state.as_deref());
     }
@@ -756,23 +788,77 @@ mod tests {
     }
 
     #[test]
-    fn revoke_all_clears_everything() {
-        let oauth = OAuthServer::load(None).expect("load");
-        let client_id = oauth.register_client(None, vec!["https://example.com/cb".into()]);
-        let code = oauth
-            .create_code(&client_id, "https://example.com/cb", "challenge")
-            .expect("code");
-        let tokens = oauth
-            .exchange_code(&code, "ignored-verifier-check-below", "https://example.com/cb")
-            .unwrap_or_else(|_| serde_json::json!({}));
-        // exchange fails (bad verifier) but that is fine; register + code existed.
-        let _ = tokens;
-        oauth.revoke_all();
-        let store = oauth.store.lock().expect("lock");
-        assert!(store.codes.is_empty());
-        assert!(store.access_tokens.is_empty());
-        assert!(store.refresh_records.is_empty());
-        drop(store);
+    fn deleting_store_file_revokes_everything() {
+        // Mirrors the production revocation path: regenerate_mcp_token and a
+        // changed static token both delete oauth.json, after which a freshly
+        // loaded server must accept nothing from before.
+        let dir = std::env::temp_dir().join(format!("mcp-oauth-revoke-{}", random_id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("oauth.json");
+        let (access, refresh) = {
+            let oauth = OAuthServer::load(Some(&path)).expect("load");
+            let client_id = oauth.register_client(None, vec!["https://example.com/cb".into()]);
+            let code = oauth
+                .create_code(
+                    &client_id,
+                    "https://example.com/cb",
+                    "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                )
+                .expect("code");
+            let tokens = oauth
+                .exchange_code(
+                    &code,
+                    "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+                    "https://example.com/cb",
+                )
+                .expect("exchange");
+            let access = tokens["access_token"].as_str().expect("access").to_string();
+            let refresh = tokens["refresh_token"].as_str().expect("refresh").to_string();
+            assert!(oauth.is_valid_access_token(&access));
+            (access, refresh)
+        };
+        assert!(path.exists(), "store should have been persisted");
+        std::fs::remove_file(&path).expect("delete store");
+        let oauth = OAuthServer::load(Some(&path)).expect("reload");
+        assert!(!oauth.is_valid_access_token(&access), "access token must be revoked");
+        assert!(oauth.refresh(&refresh).is_err(), "refresh token must be revoked");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn token_change_revokes_persisted_oauth_tokens() {
+        let dir = std::env::temp_dir().join(format!("mcp-oauth-fp-{}", random_id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("oauth.json");
+        let access = {
+            let mut oauth = OAuthServer::load(Some(&path)).expect("load");
+            oauth.set_expected_token(std::sync::Arc::from("token-a"));
+            let client_id = oauth.register_client(None, vec!["https://example.com/cb".into()]);
+            let code = oauth
+                .create_code(
+                    &client_id,
+                    "https://example.com/cb",
+                    "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                )
+                .expect("code");
+            let tokens = oauth
+                .exchange_code(
+                    &code,
+                    "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+                    "https://example.com/cb",
+                )
+                .expect("exchange");
+            tokens["access_token"].as_str().expect("access").to_string()
+        };
+        // Same static token across a restart: token stays valid.
+        let mut oauth = OAuthServer::load(Some(&path)).expect("reload");
+        oauth.set_expected_token(std::sync::Arc::from("token-a"));
+        assert!(oauth.is_valid_access_token(&access));
+        // Changed static token: everything issued under the old one is revoked.
+        let mut oauth = OAuthServer::load(Some(&path)).expect("reload 2");
+        oauth.set_expected_token(std::sync::Arc::from("token-b"));
+        assert!(!oauth.is_valid_access_token(&access));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
