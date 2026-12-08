@@ -15,6 +15,12 @@ pub enum PendingAction {
     CloseAllConnections,
     /// Close one connection by id (`DELETE /connections/:id`).
     CloseConnection(String),
+    /// Flush the fake-ip cache: active connections re-resolve DNS.
+    FlushFakeip,
+    /// Flush the DNS cache.
+    FlushDns,
+    /// Restart the core: every connection drops.
+    RestartCore,
 }
 
 impl PendingAction {
@@ -22,6 +28,9 @@ impl PendingAction {
         match self {
             Self::CloseAllConnections => "close ALL live connections through the core".to_string(),
             Self::CloseConnection(id) => format!("close connection {id}"),
+            Self::FlushFakeip => "flush the fake-ip cache (active connections re-resolve DNS)".to_string(),
+            Self::FlushDns => "flush the DNS cache".to_string(),
+            Self::RestartCore => "restart the core (every connection drops)".to_string(),
         }
     }
 }

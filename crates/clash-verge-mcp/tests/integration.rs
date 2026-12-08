@@ -74,6 +74,40 @@ impl CoreApi for MockCore {
         self.closed.lock().expect("closed lock").push(id.to_string());
         Ok(())
     }
+
+    async fn flush_fakeip(&self) -> Result<()> {
+        self.closed
+            .lock()
+            .expect("closed lock")
+            .push("flush_fakeip".to_string());
+        Ok(())
+    }
+
+    async fn flush_dns(&self) -> Result<()> {
+        self.closed.lock().expect("closed lock").push("flush_dns".to_string());
+        Ok(())
+    }
+
+    async fn restart(&self) -> Result<()> {
+        self.closed.lock().expect("closed lock").push("restart".to_string());
+        Ok(())
+    }
+
+    async fn update_proxy_provider(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn healthcheck_proxy_provider(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn update_rule_provider(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn update_geo(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn mock_config(token: &str) -> McpConfig {
@@ -343,6 +377,30 @@ async fn confirmation_gate_executes_once_and_rolls_back_unhealthy_writes() {
         .expect("confirm replay");
     assert_eq!(replay.is_error, Some(true), "token must be single-use");
     assert_eq!(core.closed.lock().expect("closed").len(), 1, "must not execute twice");
+
+    // 3b. The gate covers the other destructive ops too (restart_core here).
+    let pending_restart = client
+        .call_tool(CallToolRequestParams::new("restart_core"))
+        .await
+        .expect("restart_core");
+    let restart_text = pending_restart
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    let restart_payload: Value = serde_json::from_str(&restart_text).expect("json payload");
+    let restart_token = restart_payload["token"].as_str().expect("token").to_string();
+    assert!(!core.closed.lock().expect("closed").contains(&"restart".to_string()));
+    let confirmed_restart = client
+        .call_tool(
+            CallToolRequestParams::new("confirm_action")
+                .with_arguments(json!({ "token": restart_token }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("confirm restart");
+    assert_eq!(confirmed_restart.is_error, Some(false));
+    assert!(core.closed.lock().expect("closed").contains(&"restart".to_string()));
 
     // 4. Guarded write: health check failure triggers rollback.
     *core.fail_health_check.lock().expect("health") = true;

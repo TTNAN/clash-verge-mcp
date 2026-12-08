@@ -90,6 +90,20 @@ pub trait CoreApi: Send + Sync + 'static {
     async fn close_all_connections(&self) -> Result<()>;
     /// Close one connection (`DELETE /connections/:id`). Destructive.
     async fn close_connection(&self, id: &str) -> Result<()>;
+    /// Flush the fake-ip cache (`GET /cache/fakeip/flush`). Disruptive.
+    async fn flush_fakeip(&self) -> Result<()>;
+    /// Flush the DNS cache (`GET /cache/dns/flush`). Disruptive.
+    async fn flush_dns(&self) -> Result<()>;
+    /// Restart the core (`POST /restart`). Disruptive.
+    async fn restart(&self) -> Result<()>;
+    /// Re-pull a proxy provider's nodes (`PUT /providers/proxies/:name`).
+    async fn update_proxy_provider(&self, name: &str) -> Result<()>;
+    /// Health-check a proxy provider (`GET /providers/proxies/:name/healthcheck`).
+    async fn healthcheck_proxy_provider(&self, name: &str) -> Result<()>;
+    /// Re-pull a rule provider (`PUT /providers/rules/:name`).
+    async fn update_rule_provider(&self, name: &str) -> Result<()>;
+    /// Update the geo databases (`POST /configs/geo`).
+    async fn update_geo(&self) -> Result<()>;
 }
 
 /// Handle to a running MCP server instance.
