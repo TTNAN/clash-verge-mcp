@@ -7,6 +7,8 @@ mod effects;
 mod executor;
 mod icon;
 mod listener;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 mod profile;
 mod proxy;
 pub(crate) mod proxy_view;

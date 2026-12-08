@@ -1,0 +1,125 @@
+//! Embedded MCP server for Clash Verge Rev.
+//!
+//! Self-contained crate: the app hands it a [`CoreApi`] implementation backed
+//! by the running Mihomo core, and this crate serves MCP over Streamable HTTP
+//! on 127.0.0.1 with bearer-token authentication.
+
+mod auth;
+mod server;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result};
+use axum::{middleware, routing::get, Router};
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+};
+use tokio_util::sync::CancellationToken;
+
+pub use server::ClashVergeMcp;
+
+/// Generate a fresh random bearer token for first-run configuration.
+pub fn generate_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Runtime configuration for the MCP server.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Whether the MCP server starts with the app.
+    pub enabled: bool,
+    /// Bind host. Must stay loopback; the server refuses non-loopback hosts.
+    pub host: String,
+    /// TCP port on the loopback interface.
+    pub port: u16,
+    /// Bearer token required in the `Authorization` header.
+    pub token: String,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: "127.0.0.1".to_string(),
+            port: 39127,
+            token: generate_token(),
+        }
+    }
+}
+
+/// The operations the MCP tools need from the running Mihomo core.
+///
+/// Implemented in `src-tauri` on top of `tauri-plugin-mihomo`, and by a mock
+/// in this crate's tests. Values are JSON to keep this crate independent of
+/// the plugin's concrete model types.
+#[async_trait::async_trait]
+pub trait CoreApi: Send + Sync + 'static {
+    /// Core version info (`GET /version`).
+    async fn version(&self) -> Result<serde_json::Value>;
+    /// All proxies and groups (`GET /proxies`).
+    async fn proxies(&self) -> Result<serde_json::Value>;
+    /// Current base config snapshot (`GET /configs`).
+    async fn base_config(&self) -> Result<serde_json::Value>;
+    /// Patch the base config (`PATCH /configs`), e.g. `{"mode": "rule"}`.
+    async fn patch_base_config(&self, patch: serde_json::Value) -> Result<()>;
+}
+
+/// Handle to a running MCP server instance.
+pub struct McpServerHandle {
+    pub addr: SocketAddr,
+    shutdown: CancellationToken,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl McpServerHandle {
+    /// Gracefully stop the server and wait for it to finish.
+    pub async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = self.join.await;
+    }
+}
+
+/// Start the MCP server. Fails on non-loopback hosts and on empty tokens.
+pub async fn start(core: Arc<dyn CoreApi>, config: McpConfig) -> Result<McpServerHandle> {
+    if config.token.is_empty() {
+        anyhow::bail!("MCP bearer token must not be empty");
+    }
+    let bind_ip: std::net::IpAddr = config
+        .host
+        .parse()
+        .with_context(|| format!("invalid MCP bind host: {}", config.host))?;
+    if !bind_ip.is_loopback() {
+        anyhow::bail!("MCP server only binds to loopback, got {}", config.host);
+    }
+
+    let shutdown = CancellationToken::new();
+    let service_core = Arc::clone(&core);
+    let service = StreamableHttpService::new(
+        move || Ok(ClashVergeMcp::new(Arc::clone(&service_core))),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default().with_cancellation_token(shutdown.child_token()),
+    );
+
+    let token: Arc<str> = Arc::from(config.token.as_str());
+    let router = Router::new()
+        .route_service("/mcp", service)
+        .route("/healthz", get(|| async { "ok" }))
+        .layer(middleware::from_fn_with_state(token, auth::require_bearer));
+
+    let listener = tokio::net::TcpListener::bind((bind_ip, config.port))
+        .await
+        .with_context(|| format!("failed to bind MCP server on {}:{}", config.host, config.port))?;
+    let addr = listener.local_addr()?;
+
+    let server_shutdown = shutdown.clone();
+    let join = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { server_shutdown.cancelled().await })
+            .await;
+    });
+
+    tracing::info!(%addr, "MCP server listening");
+    Ok(McpServerHandle { addr, shutdown, join })
+}
