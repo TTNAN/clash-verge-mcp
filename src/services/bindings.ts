@@ -185,16 +185,18 @@ export const commands = {
   checkMediaUnlockItem: (name: string) =>
     __TAURI_INVOKE<UnlockItem_Serialize>('check_media_unlock_item', { name }),
   /**  MCP settings snapshot for the settings page. */
-  getMcpState: () => __TAURI_INVOKE<McpStateView>('get_mcp_state'),
+  getMcpState: () => __TAURI_INVOKE<McpStateView_Serialize>('get_mcp_state'),
   /**  Apply enable/port changes; restarts (or stops) the server in place. */
   setMcpConfig: (enabled: boolean, port: number) =>
-    __TAURI_INVOKE<McpStateView>('set_mcp_config', { enabled, port }),
+    __TAURI_INVOKE<McpStateView_Serialize>('set_mcp_config', { enabled, port }),
   /**  Generate a fresh bearer token and restart the server if running. */
   regenerateMcpToken: () =>
-    __TAURI_INVOKE<McpStateView>('regenerate_mcp_token'),
+    __TAURI_INVOKE<McpStateView_Serialize>('regenerate_mcp_token'),
   /**  Newest `lines` audit entries (default 20), oldest first. */
   getMcpAuditTail: (lines: number | null) =>
-    __TAURI_INVOKE<McpAuditEntryView[]>('get_mcp_audit_tail', { lines }),
+    __TAURI_INVOKE<McpAuditEntryView_Serialize[]>('get_mcp_audit_tail', {
+      lines,
+    }),
 }
 
 /* Types */
@@ -641,16 +643,32 @@ export type McpAuditEntryView_Serialize = {
 }
 
 /**  MCP status snapshot for the settings page. */
-export type McpStateView = {
+export type McpStateView = McpStateView_Serialize | McpStateView_Deserialize
+
+/**  MCP status snapshot for the settings page. */
+export type McpStateView_Deserialize = {
   enabled: boolean
   host: string
   port: number
   token: string
   running: boolean
-  bind_addr: string | null
+  bind_addr?: string | null
   tool_count: number
   tools: string[]
-  audit_path: string | null
+  audit_path?: string | null
+}
+
+/**  MCP status snapshot for the settings page. */
+export type McpStateView_Serialize = {
+  enabled: boolean
+  host: string
+  port: number
+  token: string
+  running: boolean
+  bind_addr?: string
+  tool_count: number
+  tools: string[]
+  audit_path?: string
 }
 
 export type NetworkInterfaceView =
