@@ -110,6 +110,8 @@ pub trait CoreApi: Send + Sync + 'static {
     async fn update_rule_provider(&self, name: &str) -> Result<()>;
     /// Update the geo databases (`POST /configs/geo`).
     async fn update_geo(&self) -> Result<()>;
+    /// Sample live traffic over the websocket for `seconds`, return aggregated rates.
+    async fn sample_traffic(&self, seconds: u32) -> Result<serde_json::Value>;
 }
 
 /// App-level (Verge) operations exposed to MCP tools, implemented by the
