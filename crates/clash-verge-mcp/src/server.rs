@@ -68,6 +68,12 @@ pub struct CloseConnectionRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ProviderRequest {
+    /// Provider name (from get_proxy_providers / get_rule_providers)
+    pub name: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ConfirmRequest {
     /// Single-use confirmation token returned by a destructive tool call
     pub token: String,
@@ -85,20 +91,29 @@ fn internal(context: &str, error: anyhow::Error) -> McpError {
     McpError::internal_error(format!("{context}: {error:#}"), None)
 }
 
-#[allow(clippy::unnecessary_wraps)] // uniform return shape with `err` keeps tool bodies terse
+#[allow(clippy::unnecessary_wraps)] // uniform return shape keeps tool bodies terse
 fn ok(value: serde_json::Value) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]))
 }
 
-#[allow(clippy::unnecessary_wraps)] // uniform return shape with `ok` keeps tool bodies terse
+#[allow(clippy::unnecessary_wraps)] // uniform return shape keeps tool bodies terse
 fn err(message: impl Into<String>) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::error(vec![ContentBlock::text(message.into())]))
 }
 
+/// Execute a pending destructive action against the core.
+async fn execute_action(core: &Arc<dyn CoreApi>, action: &PendingAction) -> Result<()> {
+    match action {
+        PendingAction::CloseAllConnections => core.close_all_connections().await,
+        PendingAction::CloseConnection(id) => core.close_connection(id).await,
+        PendingAction::FlushFakeip => core.flush_fakeip().await,
+        PendingAction::FlushDns => core.flush_dns().await,
+        PendingAction::RestartCore => core.restart().await,
+    }
+}
+
 /// Snapshot → apply → health-check → rollback on failure.
-///
-/// Returns `(result_value, rolled_back)`.
-async fn guarded_patch(core: &Arc<dyn CoreApi>, patch: serde_json::Value) -> Result<(serde_json::Value, bool)> {
+async fn guarded_patch(core: &Arc<dyn CoreApi>, patch: serde_json::Value) -> Result<serde_json::Value> {
     let snapshot = core.base_config().await?;
     core.patch_base_config(patch.clone()).await?;
     match core.version().await {
@@ -109,7 +124,7 @@ async fn guarded_patch(core: &Arc<dyn CoreApi>, patch: serde_json::Value) -> Res
                 .ok()
                 .and_then(|c| c.get("mode").cloned())
                 .unwrap_or(serde_json::Value::Null);
-            Ok((json!({ "ok": true, "mode": mode, "rolled_back": false }), false))
+            Ok(json!({ "ok": true, "mode": mode, "rolled_back": false }))
         }
         Err(health) => {
             let rollback = core.patch_base_config(snapshot).await;
@@ -135,49 +150,94 @@ impl ClashVergeMcp {
         }
     }
 
-    #[tool(description = "Get the Mihomo (Clash.Meta) core version and build info")]
-    async fn get_version(&self) -> Result<CallToolResult, McpError> {
-        match self.state.core.version().await {
+    /// Shared destructive-op flow: audit the request, execute immediately
+    /// only when confirmation is disabled, otherwise register a token.
+    async fn gated(&self, tool: &str, args: &str, action: PendingAction) -> Result<CallToolResult, McpError> {
+        self.state.audit(tool, args, "requested", None);
+        if !self.state.require_confirmation {
+            return match execute_action(&self.state.core, &action).await {
+                Ok(()) => {
+                    self.state
+                        .audit(tool, args, "ok", Some("without confirmation (disabled)"));
+                    ok(json!({ "ok": true, "executed": action.describe() }))
+                }
+                Err(e) => {
+                    self.state.audit(tool, args, "error", Some(&e.to_string()));
+                    Err(internal(tool, e))
+                }
+            };
+        }
+        let token = self
+            .state
+            .confirmations
+            .register(action.clone(), self.state.confirmation_ttl);
+        ok(json!({
+            "confirmation_required": true,
+            "action": action.describe(),
+            "token": token,
+            "expires_in_secs": self.state.confirmation_ttl.as_secs(),
+            "how_to_confirm": "call confirm_action with this token",
+        }))
+    }
+
+    /// Shared read-only flow: call the core, audit the outcome.
+    async fn read(
+        &self,
+        tool: &str,
+        args: &str,
+        call: impl std::future::Future<Output = Result<serde_json::Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        match call.await {
             Ok(value) => {
-                self.state.audit("get_version", "{}", "ok", None);
+                self.state.audit(tool, args, "ok", None);
                 ok(value)
             }
             Err(e) => {
-                self.state.audit("get_version", "{}", "error", Some(&e.to_string()));
-                Err(internal("get core version", e))
+                self.state.audit(tool, args, "error", Some(&e.to_string()));
+                Err(internal(tool, e))
             }
         }
+    }
+
+    #[tool(description = "Get the Mihomo (Clash.Meta) core version and build info")]
+    async fn get_version(&self) -> Result<CallToolResult, McpError> {
+        let core = Arc::clone(&self.state.core);
+        self.read("get_version", "{}", async move { core.version().await })
+            .await
     }
 
     #[tool(
         description = "List all proxies and proxy groups with their types, current selections and last delay results"
     )]
     async fn get_proxies(&self) -> Result<CallToolResult, McpError> {
-        match self.state.core.proxies().await {
-            Ok(value) => {
-                self.state.audit("get_proxies", "{}", "ok", None);
-                ok(value)
-            }
-            Err(e) => {
-                self.state.audit("get_proxies", "{}", "error", Some(&e.to_string()));
-                Err(internal("list proxies", e))
-            }
-        }
+        let core = Arc::clone(&self.state.core);
+        self.read("get_proxies", "{}", async move { core.proxies().await })
+            .await
     }
 
     #[tool(description = "Get the current outbound mode of the core: rule, global or direct")]
     async fn get_mode(&self) -> Result<CallToolResult, McpError> {
-        match self.state.core.base_config().await {
-            Ok(config) => {
-                self.state.audit("get_mode", "{}", "ok", None);
-                let mode = config.get("mode").cloned().unwrap_or(serde_json::Value::Null);
-                ok(json!({ "mode": mode }))
-            }
-            Err(e) => {
-                self.state.audit("get_mode", "{}", "error", Some(&e.to_string()));
-                Err(internal("read base config", e))
-            }
-        }
+        let core = Arc::clone(&self.state.core);
+        let value = self
+            .read("get_mode", "{}", async move { core.base_config().await })
+            .await?;
+        // Re-shape to just the mode; the read helper already audited.
+        let text = value
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        let config: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let mode = config.get("mode").cloned().unwrap_or(serde_json::Value::Null);
+        ok(json!({ "mode": mode }))
+    }
+
+    #[tool(description = "Get the full base config of the core (ports, mode, tun, dns, log level, ...)")]
+    async fn get_base_config(&self) -> Result<CallToolResult, McpError> {
+        let core = Arc::clone(&self.state.core);
+        self.read("get_base_config", "{}", async move { core.base_config().await })
+            .await
     }
 
     #[tool(
@@ -194,7 +254,7 @@ impl ClashVergeMcp {
             ));
         }
         match guarded_patch(&self.state.core, json!({ "mode": mode })).await {
-            Ok((value, _)) => {
+            Ok(value) => {
                 self.state.audit("switch_mode", &args, "ok", None);
                 ok(value)
             }
@@ -208,60 +268,29 @@ impl ClashVergeMcp {
 
     #[tool(description = "List live connections through the core: chains, rules that matched, traffic per connection")]
     async fn get_connections(&self) -> Result<CallToolResult, McpError> {
-        match self.state.core.connections().await {
-            Ok(value) => {
-                self.state.audit("get_connections", "{}", "ok", None);
-                ok(value)
-            }
-            Err(e) => {
-                self.state.audit("get_connections", "{}", "error", Some(&e.to_string()));
-                Err(internal("list connections", e))
-            }
-        }
+        let core = Arc::clone(&self.state.core);
+        self.read("get_connections", "{}", async move { core.connections().await })
+            .await
     }
 
     #[tool(description = "List all active proxy rules in order (first match wins)")]
     async fn get_rules(&self) -> Result<CallToolResult, McpError> {
-        match self.state.core.rules().await {
-            Ok(value) => {
-                self.state.audit("get_rules", "{}", "ok", None);
-                ok(value)
-            }
-            Err(e) => {
-                self.state.audit("get_rules", "{}", "error", Some(&e.to_string()));
-                Err(internal("list rules", e))
-            }
-        }
+        let core = Arc::clone(&self.state.core);
+        self.read("get_rules", "{}", async move { core.rules().await }).await
     }
 
     #[tool(description = "List rule providers with their vehicle types and rule counts")]
     async fn get_rule_providers(&self) -> Result<CallToolResult, McpError> {
-        match self.state.core.rule_providers().await {
-            Ok(value) => {
-                self.state.audit("get_rule_providers", "{}", "ok", None);
-                ok(value)
-            }
-            Err(e) => {
-                self.state
-                    .audit("get_rule_providers", "{}", "error", Some(&e.to_string()));
-                Err(internal("list rule providers", e))
-            }
-        }
+        let core = Arc::clone(&self.state.core);
+        self.read("get_rule_providers", "{}", async move { core.rule_providers().await })
+            .await
     }
 
     #[tool(description = "List proxy providers with their nodes and health-check status")]
     async fn get_proxy_providers(&self) -> Result<CallToolResult, McpError> {
-        match self.state.core.proxy_providers().await {
-            Ok(value) => {
-                self.state.audit("get_proxy_providers", "{}", "ok", None);
-                ok(value)
-            }
-            Err(e) => {
-                self.state
-                    .audit("get_proxy_providers", "{}", "error", Some(&e.to_string()));
-                Err(internal("list proxy providers", e))
-            }
-        }
+        let core = Arc::clone(&self.state.core);
+        self.read("get_proxy_providers", "{}", async move { core.proxy_providers().await })
+            .await
     }
 
     #[tool(description = "Latency-test every node in a proxy group and return per-node delays in milliseconds")]
@@ -279,22 +308,12 @@ impl ClashVergeMcp {
             .test_url
             .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
         let timeout_ms = req.timeout_ms.unwrap_or(5000);
-        match self
-            .state
-            .core
-            .delay_group(req.group.trim(), &test_url, timeout_ms)
-            .await
-        {
-            Ok(value) => {
-                self.state.audit("test_group_delay", &args, "ok", None);
-                ok(value)
-            }
-            Err(e) => {
-                self.state
-                    .audit("test_group_delay", &args, "error", Some(&e.to_string()));
-                Err(internal("test group delay", e))
-            }
-        }
+        let core = Arc::clone(&self.state.core);
+        let group = req.group.trim().to_string();
+        self.read("test_group_delay", &args, async move {
+            core.delay_group(&group, &test_url, timeout_ms).await
+        })
+        .await
     }
 
     #[tool(description = "Select a node inside a proxy group (the same action as clicking a node in the GUI)")]
@@ -319,40 +338,101 @@ impl ClashVergeMcp {
         }
     }
 
+    #[tool(description = "Re-pull a proxy provider's node list from its subscription URL")]
+    async fn update_proxy_provider(
+        &self,
+        Parameters(req): Parameters<ProviderRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "name": req.name }).to_string();
+        let name = req.name.trim();
+        if name.is_empty() {
+            self.state
+                .audit("update_proxy_provider", &args, "rejected", Some("empty name"));
+            return err("provider name must not be empty");
+        }
+        match self.state.core.update_proxy_provider(name).await {
+            Ok(()) => {
+                self.state.audit("update_proxy_provider", &args, "ok", None);
+                ok(json!({ "ok": true, "updated": name }))
+            }
+            Err(e) => {
+                self.state
+                    .audit("update_proxy_provider", &args, "error", Some(&e.to_string()));
+                Err(internal("update proxy provider", e))
+            }
+        }
+    }
+
+    #[tool(description = "Trigger a health check on a proxy provider's nodes")]
+    async fn healthcheck_proxy_provider(
+        &self,
+        Parameters(req): Parameters<ProviderRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "name": req.name }).to_string();
+        let name = req.name.trim();
+        if name.is_empty() {
+            self.state
+                .audit("healthcheck_proxy_provider", &args, "rejected", Some("empty name"));
+            return err("provider name must not be empty");
+        }
+        match self.state.core.healthcheck_proxy_provider(name).await {
+            Ok(()) => {
+                self.state.audit("healthcheck_proxy_provider", &args, "ok", None);
+                ok(json!({ "ok": true, "healthchecked": name }))
+            }
+            Err(e) => {
+                self.state
+                    .audit("healthcheck_proxy_provider", &args, "error", Some(&e.to_string()));
+                Err(internal("healthcheck proxy provider", e))
+            }
+        }
+    }
+
+    #[tool(description = "Re-pull a rule provider from its URL")]
+    async fn update_rule_provider(
+        &self,
+        Parameters(req): Parameters<ProviderRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "name": req.name }).to_string();
+        let name = req.name.trim();
+        if name.is_empty() {
+            self.state
+                .audit("update_rule_provider", &args, "rejected", Some("empty name"));
+            return err("provider name must not be empty");
+        }
+        match self.state.core.update_rule_provider(name).await {
+            Ok(()) => {
+                self.state.audit("update_rule_provider", &args, "ok", None);
+                ok(json!({ "ok": true, "updated": name }))
+            }
+            Err(e) => {
+                self.state
+                    .audit("update_rule_provider", &args, "error", Some(&e.to_string()));
+                Err(internal("update rule provider", e))
+            }
+        }
+    }
+
+    #[tool(description = "Update the geo IP/site databases")]
+    async fn update_geo(&self) -> Result<CallToolResult, McpError> {
+        match self.state.core.update_geo().await {
+            Ok(()) => {
+                self.state.audit("update_geo", "{}", "ok", None);
+                ok(json!({ "ok": true }))
+            }
+            Err(e) => {
+                self.state.audit("update_geo", "{}", "error", Some(&e.to_string()));
+                Err(internal("update geo databases", e))
+            }
+        }
+    }
+
     #[tool(
         description = "DESTRUCTIVE: close every live connection through the core. Does not execute immediately — returns a single-use confirmation token; call confirm_action with that token to execute."
     )]
     async fn close_all_connections(&self) -> Result<CallToolResult, McpError> {
-        self.state.audit("close_all_connections", "{}", "requested", None);
-        if !self.state.require_confirmation {
-            match self.state.core.close_all_connections().await {
-                Ok(()) => {
-                    self.state.audit(
-                        "close_all_connections",
-                        "{}",
-                        "ok",
-                        Some("without confirmation (disabled)"),
-                    );
-                    return ok(json!({ "ok": true, "closed": "all" }));
-                }
-                Err(e) => {
-                    self.state
-                        .audit("close_all_connections", "{}", "error", Some(&e.to_string()));
-                    return Err(internal("close all connections", e));
-                }
-            }
-        }
-        let token = self
-            .state
-            .confirmations
-            .register(PendingAction::CloseAllConnections, self.state.confirmation_ttl);
-        ok(json!({
-            "confirmation_required": true,
-            "action": PendingAction::CloseAllConnections.describe(),
-            "token": token,
-            "expires_in_secs": self.state.confirmation_ttl.as_secs(),
-            "how_to_confirm": "call confirm_action with this token",
-        }))
+        self.gated("close_all_connections", "{}", PendingAction::CloseAllConnections)
+            .await
     }
 
     #[tool(
@@ -369,32 +449,28 @@ impl ClashVergeMcp {
             return err("connection id must not be empty");
         }
         let action = PendingAction::CloseConnection(req.id.trim().to_string());
-        self.state.audit("close_connection", &args, "requested", None);
-        if !self.state.require_confirmation {
-            match self.state.core.close_connection(req.id.trim()).await {
-                Ok(()) => {
-                    self.state
-                        .audit("close_connection", &args, "ok", Some("without confirmation (disabled)"));
-                    return ok(json!({ "ok": true, "closed": req.id.trim() }));
-                }
-                Err(e) => {
-                    self.state
-                        .audit("close_connection", &args, "error", Some(&e.to_string()));
-                    return Err(internal("close connection", e));
-                }
-            }
-        }
-        let token = self
-            .state
-            .confirmations
-            .register(action.clone(), self.state.confirmation_ttl);
-        ok(json!({
-            "confirmation_required": true,
-            "action": action.describe(),
-            "token": token,
-            "expires_in_secs": self.state.confirmation_ttl.as_secs(),
-            "how_to_confirm": "call confirm_action with this token",
-        }))
+        self.gated("close_connection", &args, action).await
+    }
+
+    #[tool(
+        description = "DISRUPTIVE: flush the fake-ip cache; active connections re-resolve DNS. Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn flush_fakeip_cache(&self) -> Result<CallToolResult, McpError> {
+        self.gated("flush_fakeip_cache", "{}", PendingAction::FlushFakeip).await
+    }
+
+    #[tool(
+        description = "DISRUPTIVE: flush the DNS cache. Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn flush_dns_cache(&self) -> Result<CallToolResult, McpError> {
+        self.gated("flush_dns_cache", "{}", PendingAction::FlushDns).await
+    }
+
+    #[tool(
+        description = "DESTRUCTIVE: restart the core, dropping every connection. Returns a single-use confirmation token; call confirm_action with it to execute."
+    )]
+    async fn restart_core(&self) -> Result<CallToolResult, McpError> {
+        self.gated("restart_core", "{}", PendingAction::RestartCore).await
     }
 
     #[tool(
@@ -411,11 +487,7 @@ impl ClashVergeMcp {
             return err("unknown, already used or expired confirmation token");
         };
         let description = action.describe();
-        let result = match &action {
-            PendingAction::CloseAllConnections => self.state.core.close_all_connections().await,
-            PendingAction::CloseConnection(id) => self.state.core.close_connection(id).await,
-        };
-        match result {
+        match execute_action(&self.state.core, &action).await {
             Ok(()) => {
                 self.state.audit("confirm_action", &description, "ok", None);
                 ok(json!({ "ok": true, "executed": description }))
@@ -454,11 +526,12 @@ impl ServerHandler for ClashVergeMcp {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("clash-verge-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Control the Clash Verge Mihomo core: inspect proxies, connections and rules; \
-                 read and switch the outbound mode; test delays; select nodes. Destructive \
-                 operations (closing connections) return a single-use confirmation token and \
-                 only execute via confirm_action. Config writes are snapshotted, health-checked \
-                 and rolled back on failure. Every call is recorded in the audit log."
+                "Control the Clash Verge Mihomo core: inspect proxies, connections, rules and \
+                 providers; read and switch the outbound mode; test delays; select nodes; update \
+                 providers and geo databases. Disruptive/destructive operations (closing \
+                 connections, cache flushes, core restart) return a single-use confirmation token \
+                 and only execute via confirm_action. Config writes are snapshotted, \
+                 health-checked and rolled back on failure. Every call is recorded in the audit log."
                     .to_string(),
             )
     }

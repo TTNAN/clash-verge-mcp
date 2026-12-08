@@ -76,6 +76,41 @@ impl CoreApi for MihomoCoreApi {
         Handle::mihomo().close_connection(id).await?;
         Ok(())
     }
+
+    async fn flush_fakeip(&self) -> Result<()> {
+        Handle::mihomo().flush_fakeip().await?;
+        Ok(())
+    }
+
+    async fn flush_dns(&self) -> Result<()> {
+        Handle::mihomo().flush_dns().await?;
+        Ok(())
+    }
+
+    async fn restart(&self) -> Result<()> {
+        Handle::mihomo().restart().await?;
+        Ok(())
+    }
+
+    async fn update_proxy_provider(&self, name: &str) -> Result<()> {
+        Handle::mihomo().update_proxy_provider(name).await?;
+        Ok(())
+    }
+
+    async fn healthcheck_proxy_provider(&self, name: &str) -> Result<()> {
+        Handle::mihomo().healthcheck_proxy_provider(name).await?;
+        Ok(())
+    }
+
+    async fn update_rule_provider(&self, name: &str) -> Result<()> {
+        Handle::mihomo().update_rule_provider(name).await?;
+        Ok(())
+    }
+
+    async fn update_geo(&self) -> Result<()> {
+        Handle::mihomo().update_geo().await?;
+        Ok(())
+    }
 }
 
 fn config_path() -> Result<PathBuf> {
