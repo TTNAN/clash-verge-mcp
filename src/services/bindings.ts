@@ -623,7 +623,7 @@ export type McpAuditEntryView =
 /**  One parsed line of the JSONL audit log. */
 export type McpAuditEntryView_Deserialize = {
   /**  Seconds since Unix epoch (f64 keeps the specta export a TS `number`). */
-  ts_unix: number
+  ts_unix: number | null
   tool: string
   args: string
   outcome: string
@@ -633,7 +633,7 @@ export type McpAuditEntryView_Deserialize = {
 /**  One parsed line of the JSONL audit log. */
 export type McpAuditEntryView_Serialize = {
   /**  Seconds since Unix epoch (f64 keeps the specta export a TS `number`). */
-  ts_unix: number
+  ts_unix: number | null
   tool: string
   args: string
   outcome: string

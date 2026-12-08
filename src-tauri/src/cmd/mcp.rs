@@ -25,6 +25,6 @@ pub async fn regenerate_mcp_token() -> CmdResult<crate::feat::mcp::McpStateView>
 /// Newest `lines` audit entries (default 20), oldest first.
 #[tauri::command]
 #[specta::specta]
-pub fn get_mcp_audit_tail(lines: Option<u32>) -> CmdResult<Vec<crate::feat::mcp::McpAuditEntryView>> {
-    Ok(crate::feat::mcp::mcp_audit_tail(lines.unwrap_or(20) as usize))
+pub fn get_mcp_audit_tail(lines: Option<u32>) -> Vec<crate::feat::mcp::McpAuditEntryView> {
+    crate::feat::mcp::mcp_audit_tail(lines.unwrap_or(20) as usize)
 }
