@@ -54,13 +54,24 @@ fn after_change_clash_mode() {
     });
 }
 
-/// Propagates mihomo PATCH failures so the frontend can roll back its optimistic mode.
+/// Propagates mihomo PATCH and persist failures so the frontend can roll back its
+/// optimistic mode. A persist failure rolls the core back to the previous mode:
+/// core and on-disk config must never drift apart.
 pub async fn change_clash_mode(mode: String) -> Result<(), String> {
     let mut mapping = Mapping::new();
     mapping.insert(Value::from("mode"), Value::from(mode.as_str()));
     let json_value = serde_json::json!({
         "mode": mode
     });
+
+    // Snapshot the live mode for rollback before touching anything.
+    let old_mode = handle::Handle::mihomo()
+        .get_base_config()
+        .await
+        .ok()
+        .map(|c| c.mode.to_string())
+        .filter(|m| !m.is_empty() && m.as_str() != mode.as_str());
+
     if let Err(err) = handle::Handle::mihomo().patch_base_config(&json_value).await {
         logging!(error, Type::Core, "change clash mode failed: {err}");
         return Err(err.to_string().into());
@@ -79,10 +90,28 @@ pub async fn change_clash_mode(mode: String) -> Result<(), String> {
         clash.apply();
         clash.data_arc().save_config().await
     };
-    if save_result.is_ok() {
-        announce(Refresh::Clash);
-        tray::Tray::global().update_menu_and_icon().await;
+    if let Err(err) = save_result {
+        logging!(
+            error,
+            Type::Core,
+            "persist clash mode failed: {err:#}; rolling back core mode"
+        );
+        let rollback = match &old_mode {
+            Some(old) => match handle::Handle::mihomo()
+                .patch_base_config(&serde_json::json!({ "mode": old }))
+                .await
+            {
+                Ok(()) => format!("core restored to {}", old.as_str()),
+                Err(e) => format!("core rollback FAILED: {e}"),
+            },
+            None => "core rollback skipped (previous mode unknown)".to_string(),
+        };
+        logging!(error, Type::Core, "mode change aborted: {rollback}");
+        return Err(format!("failed to persist mode (disk unchanged): {err:#}; {rollback}").into());
     }
+
+    announce(Refresh::Clash);
+    tray::Tray::global().update_menu_and_icon().await;
 
     let is_auto_close_connection = Config::verge().await.data_arc().auto_close_connection.unwrap_or(false);
     if is_auto_close_connection {

@@ -223,11 +223,19 @@ fn load_or_create_config() -> Result<McpConfig> {
     Ok(config)
 }
 
-/// Live server handle; `None` while the server is stopped.
-static MCP_HANDLE: OnceLock<Mutex<Option<clash_verge_mcp::McpServerHandle>>> = OnceLock::new();
+/// Live server handle plus the token it was launched with; `None` while stopped.
+static MCP_HANDLE: OnceLock<Mutex<Option<(String, clash_verge_mcp::McpServerHandle)>>> = OnceLock::new();
 
-fn handle_slot() -> &'static Mutex<Option<clash_verge_mcp::McpServerHandle>> {
+fn handle_slot() -> &'static Mutex<Option<(String, clash_verge_mcp::McpServerHandle)>> {
     MCP_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+/// Delete persisted OAuth state; every token it holds was issued under a
+/// static token that no longer exists.
+fn revoke_oauth_state() {
+    if let Ok(dir) = dirs::app_home_dir() {
+        let _ = std::fs::remove_file(dir.join("oauth.json"));
+    }
 }
 
 async fn launch(mut config: McpConfig) -> Result<clash_verge_mcp::McpServerHandle> {
@@ -262,6 +270,7 @@ pub fn init_mcp_server() {
         match load_or_create_config() {
             Ok(config) if config.enabled => {
                 let port = config.port;
+                let token = config.token.clone();
                 match launch(config).await {
                     Ok(handle) => {
                         logging!(
@@ -270,7 +279,7 @@ pub fn init_mcp_server() {
                             "MCP server ready on http://{} (bearer token in mcp.json)",
                             handle.addr
                         );
-                        *handle_slot().lock().await = Some(handle);
+                        *handle_slot().lock().await = Some((token, handle));
                     }
                     Err(e) => {
                         logging!(error, Type::Setup, "MCP server failed to start on port {port}: {e:#}");
@@ -317,7 +326,7 @@ async fn state_with(config: McpConfig) -> McpStateView {
         port: config.port,
         token: config.token,
         running: guard.is_some(),
-        bind_addr: guard.as_ref().map(|h| h.addr.to_string()),
+        bind_addr: guard.as_ref().map(|(_, handle)| handle.addr.to_string()),
         tool_count: clash_verge_mcp::TOOL_NAMES.len() as u32,
         tools: clash_verge_mcp::TOOL_NAMES.iter().map(|s| (*s).to_string()).collect(),
         audit_path: dirs::app_home_dir()
@@ -341,13 +350,23 @@ pub async fn apply_mcp_config(enabled: bool, port: u16) -> Result<McpStateView> 
     save_config(&config)?;
 
     let mut guard = handle_slot().lock().await;
-    if let Some(handle) = guard.take() {
+    // A token change (e.g. a manual mcp.json edit) invalidates every OAuth
+    // token issued under the previous one.
+    let old_token = guard.as_ref().map(|(token, _)| token.clone());
+    if let Some((_, handle)) = guard.take() {
         handle.stop().await;
     }
     if enabled {
+        if old_token.as_deref() != Some(config.token.as_str()) {
+            if old_token.is_some() {
+                logging!(info, Type::Setup, "MCP token changed; revoking all OAuth tokens");
+            }
+            revoke_oauth_state();
+        }
+        let token = config.token.clone();
         match launch(config).await {
             Ok(handle) => {
-                *guard = Some(handle);
+                *guard = Some((token, handle));
             }
             Err(e) => {
                 logging!(error, Type::Setup, "MCP server failed to restart on port {port}: {e:#}");
@@ -367,17 +386,16 @@ pub async fn regenerate_mcp_token() -> Result<McpStateView> {
     let mut config = load_or_create_config()?;
     config.token = clash_verge_mcp::generate_token();
     save_config(&config)?;
-    if let Ok(dir) = dirs::app_home_dir() {
-        let _ = std::fs::remove_file(dir.join("oauth.json"));
-    }
+    revoke_oauth_state();
 
     // Hold the slot lock across stop + relaunch so the server never ends up
     // down when a concurrent enable/disable runs.
+    let token = config.token.clone();
     let mut guard = handle_slot().lock().await;
-    if let Some(handle) = guard.take() {
+    if let Some((_, handle)) = guard.take() {
         handle.stop().await;
         let handle = launch(config).await?;
-        *guard = Some(handle);
+        *guard = Some((token, handle));
     }
     drop(guard);
     mcp_state().await

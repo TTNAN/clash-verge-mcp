@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 #[derive(Default)]
 struct MockCore {
-    mode: Mutex<String>,
+    mode: Arc<Mutex<String>>,
     fail_health_check: Mutex<bool>,
     closed: Mutex<Vec<String>>,
     selected: Mutex<Vec<(String, String)>>,
@@ -127,6 +127,8 @@ impl CoreApi for MockCore {
 struct MockVerge {
     current: Mutex<String>,
     modes: Mutex<Vec<String>>,
+    /// The app-consistent mode path also updates the core's stored mode.
+    core_mode: Option<Arc<Mutex<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -171,6 +173,9 @@ impl VergeApi for MockVerge {
 
     async fn change_mode(&self, mode: &str) -> Result<()> {
         self.modes.lock().expect("modes lock").push(mode.to_string());
+        if let Some(core_mode) = &self.core_mode {
+            *core_mode.lock().expect("core mode lock") = mode.to_string();
+        }
         Ok(())
     }
 }
@@ -394,6 +399,7 @@ async fn confirmation_gate_executes_once_and_rolls_back_unhealthy_writes() {
         Some(Arc::new(MockVerge {
             current: Mutex::new("sub-a".to_string()),
             modes: Mutex::new(Vec::new()),
+            core_mode: None,
         })),
         mock_config("secret"),
         Some(&audit_path),
@@ -907,6 +913,7 @@ async fn switch_mode_uses_app_consistent_path() {
     let verge = Arc::new(MockVerge {
         current: Mutex::new("sub-a".to_string()),
         modes: Mutex::new(Vec::new()),
+        core_mode: Some(Arc::clone(&core.mode)),
     });
     let server = start(core, Some(verge.clone()), mock_config("secret"), None)
         .await
@@ -956,6 +963,7 @@ async fn switch_mode_rolls_back_via_app_when_core_unhealthy() {
     let verge = Arc::new(MockVerge {
         current: Mutex::new("sub-a".to_string()),
         modes: Mutex::new(Vec::new()),
+        core_mode: Some(Arc::clone(&core.mode)),
     });
     let server = start(core, Some(verge.clone()), mock_config("secret"), None)
         .await

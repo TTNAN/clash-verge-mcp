@@ -24,6 +24,9 @@ const VALID_MODES: [&str; 3] = ["rule", "global", "direct"];
 pub struct SharedState {
     pub core: Arc<dyn CoreApi>,
     pub verge: Option<Arc<dyn VergeApi>>,
+    /// Serializes mode switches so concurrent clients cannot interleave
+    /// patch/health-check sequences.
+    pub mode_lock: Arc<tokio::sync::Mutex<()>>,
     pub scenes: Option<crate::scenes::SceneStore>,
     pub confirmations: ConfirmationStore,
     pub audit: Option<AuditLog>,
@@ -202,16 +205,16 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
                     Some(verge) => verge.change_mode(mode).await,
                     None => core.patch_base_config(json!({ "mode": mode })).await,
                 } {
-                    rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
-                    anyhow::bail!("failed to set mode {mode}: {e:#}; rolled back");
+                    let rb = rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
+                    anyhow::bail!("failed to set mode {mode}: {e:#}; {rb}");
                 }
                 steps.insert("mode".into(), json!(mode));
             }
             let mut restored = serde_json::Map::new();
             for (group, node) in &scene.selections {
                 if let Err(e) = core.select_node(group, node).await {
-                    rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
-                    anyhow::bail!("failed to select {node} in {group}: {e:#}; rolled back");
+                    let rb = rollback_scene(&state.core, &state.verge, &prior_selections, prior_mode.as_deref()).await;
+                    anyhow::bail!("failed to select {node} in {group}: {e:#}; {rb}");
                 }
                 restored.insert(group.clone(), json!(node));
             }
@@ -234,6 +237,9 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
 /// the frontend in sync. Falls back to a core-only guarded patch when no
 /// app-level bridge is available (headless/testing).
 async fn guarded_mode_change(state: &SharedState, mode: &str) -> Result<serde_json::Value> {
+    // Serialize mode switches: concurrent clients must not interleave
+    // patch + verify sequences.
+    let _serialize = state.mode_lock.lock().await;
     let Some(verge) = &state.verge else {
         return guarded_patch(&state.core, json!({ "mode": mode })).await;
     };
@@ -244,9 +250,33 @@ async fn guarded_mode_change(state: &SharedState, mode: &str) -> Result<serde_js
         .ok()
         .and_then(|c| c.get("mode").and_then(|m| m.as_str()).map(str::to_string))
         .filter(|m| !m.is_empty());
+    // change_mode persists via the app and rolls the core back itself when the
+    // persist fails, so reaching this line means disk and core agree.
     verge.change_mode(mode).await?;
     match state.core.version().await {
-        Ok(_) => Ok(json!({ "ok": true, "mode": mode, "persisted": true, "rolled_back": false })),
+        Ok(_) => {
+            // Read the mode back instead of trusting the write.
+            let live = state
+                .core
+                .base_config()
+                .await
+                .ok()
+                .and_then(|c| c.get("mode").and_then(|m| m.as_str()).map(str::to_string));
+            if live.as_deref() != Some(mode) {
+                let rollback = match &old_mode {
+                    Some(old) => match verge.change_mode(old).await {
+                        Ok(()) => format!("restored previous mode {old}"),
+                        Err(e) => format!("FAILED: {e:#}"),
+                    },
+                    None => "skipped (previous mode unknown)".to_string(),
+                };
+                anyhow::bail!(
+                    "mode read-back shows {:?}, expected {mode:?}; rollback: {rollback}",
+                    live
+                );
+            }
+            Ok(json!({ "ok": true, "mode": mode, "persisted": true, "rolled_back": false }))
+        }
         Err(health) => {
             let rollback = match &old_mode {
                 Some(old) => match verge.change_mode(old).await {
@@ -264,24 +294,35 @@ async fn guarded_mode_change(state: &SharedState, mode: &str) -> Result<serde_js
 }
 
 /// Restore prior group selections and mode after a partial scene apply.
+/// Returns an honest human-readable outcome for the error message.
 async fn rollback_scene(
     core: &Arc<dyn CoreApi>,
     verge: &Option<Arc<dyn VergeApi>>,
     prior_selections: &[(String, String)],
     prior_mode: Option<&str>,
-) {
+) -> String {
+    let mut failures: Vec<String> = Vec::new();
     for (group, node) in prior_selections {
-        let _ = core.select_node(group, node).await;
+        if let Err(e) = core.select_node(group, node).await {
+            failures.push(format!("selection {group}->{node}: {e:#}"));
+        }
     }
     if let Some(mode) = prior_mode {
-        match verge {
-            Some(verge) => {
-                let _ = verge.change_mode(mode).await;
-            }
-            None => {
-                let _ = core.patch_base_config(json!({ "mode": mode })).await;
-            }
+        let result = match verge {
+            Some(verge) => verge.change_mode(mode).await.map_err(|e| e.to_string()),
+            None => core
+                .patch_base_config(json!({ "mode": mode }))
+                .await
+                .map_err(|e| e.to_string()),
+        };
+        if let Err(e) = result {
+            failures.push(format!("mode {mode}: {e}"));
         }
+    }
+    if failures.is_empty() {
+        "rollback succeeded".to_string()
+    } else {
+        format!("rollback FAILED: {}", failures.join("; "))
     }
 }
 
