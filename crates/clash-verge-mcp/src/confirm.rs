@@ -25,6 +25,8 @@ pub enum PendingAction {
     SwitchProfile(String),
     /// Re-fetch a subscription profile from its URL.
     RefreshProfile(String),
+    /// Apply a named scene: set mode and re-select nodes in every stored group.
+    ApplyScene(String),
 }
 
 impl PendingAction {
@@ -37,6 +39,7 @@ impl PendingAction {
             Self::RestartCore => "restart the core (every connection drops)".to_string(),
             Self::SwitchProfile(uid) => format!("switch the active profile to {uid}"),
             Self::RefreshProfile(uid) => format!("re-fetch subscription profile {uid} from its URL"),
+            Self::ApplyScene(name) => format!("apply scene {name}: set its mode and re-select its stored nodes"),
         }
     }
 }

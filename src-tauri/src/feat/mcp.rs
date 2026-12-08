@@ -184,9 +184,12 @@ fn load_or_create_config() -> Result<McpConfig> {
 pub fn init_mcp_server() {
     AsyncHandler::spawn(|| async move {
         match load_or_create_config() {
-            Ok(config) if config.enabled => {
+            Ok(mut config) if config.enabled => {
                 let port = config.port;
                 let audit_path = dirs::app_home_dir().ok().map(|dir| dir.join("mcp-audit.jsonl"));
+                if config.scenes_path.is_none() {
+                    config.scenes_path = dirs::app_home_dir().ok().map(|dir| dir.join("mcp-scenes.json"));
+                }
                 match clash_verge_mcp::start(
                     Arc::new(MihomoCoreApi),
                     Some(Arc::new(VergeAppApi)),

@@ -7,6 +7,7 @@
 mod audit;
 mod auth;
 mod confirm;
+mod scenes;
 mod server;
 
 use std::net::SocketAddr;
@@ -21,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use audit::AuditLog;
 pub use confirm::{ConfirmationStore, PendingAction};
+pub use scenes::{Scene, SceneStore};
 pub use server::ClashVergeMcp;
 
 /// Generate a fresh random bearer token for first-run configuration.
@@ -44,6 +46,9 @@ pub struct McpConfig {
     pub require_confirmation: bool,
     /// Seconds a confirmation token stays valid.
     pub confirmation_ttl_secs: u64,
+    /// Where named scenes are stored (JSON). None disables scene tools.
+    #[serde(default)]
+    pub scenes_path: Option<std::path::PathBuf>,
 }
 
 impl Default for McpConfig {
@@ -54,6 +59,7 @@ impl Default for McpConfig {
             port: 39127,
             token: generate_token(),
             require_confirmation: true,
+            scenes_path: None,
             confirmation_ttl_secs: 120,
         }
     }
@@ -172,6 +178,7 @@ pub async fn start(
         verge,
         confirmations: ConfirmationStore::default(),
         audit: audit_log,
+        scenes: config.scenes_path.clone().map(SceneStore::new),
         require_confirmation: config.require_confirmation,
         confirmation_ttl: std::time::Duration::from_secs(config.confirmation_ttl_secs.max(5)),
     };
