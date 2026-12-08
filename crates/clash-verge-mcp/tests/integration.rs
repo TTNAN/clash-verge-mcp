@@ -9,11 +9,16 @@ use serde_json::{json, Value};
 #[derive(Default)]
 struct MockCore {
     mode: Mutex<String>,
+    fail_health_check: Mutex<bool>,
+    closed: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
 impl CoreApi for MockCore {
     async fn version(&self) -> Result<Value> {
+        if *self.fail_health_check.lock().expect("health lock") {
+            anyhow::bail!("core unhealthy");
+        }
         Ok(json!({ "meta": true, "version": "v1.19.0-mock" }))
     }
 
@@ -59,6 +64,16 @@ impl CoreApi for MockCore {
         }
         Ok(())
     }
+
+    async fn close_all_connections(&self) -> Result<()> {
+        self.closed.lock().expect("closed lock").push("*".to_string());
+        Ok(())
+    }
+
+    async fn close_connection(&self, id: &str) -> Result<()> {
+        self.closed.lock().expect("closed lock").push(id.to_string());
+        Ok(())
+    }
 }
 
 fn mock_config(token: &str) -> McpConfig {
@@ -67,12 +82,14 @@ fn mock_config(token: &str) -> McpConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
         token: token.to_string(),
+        require_confirmation: true,
+        confirmation_ttl_secs: 60,
     }
 }
 
 #[tokio::test]
 async fn rejects_missing_and_wrong_token() {
-    let server = start(Arc::new(MockCore::default()), mock_config("good-token"))
+    let server = start(Arc::new(MockCore::default()), mock_config("good-token"), None)
         .await
         .expect("start");
     let url = format!("http://{}/mcp", server.addr);
@@ -104,10 +121,10 @@ async fn rejects_missing_and_wrong_token() {
 async fn refuses_non_loopback_and_empty_token() {
     let mut cfg = mock_config("t");
     cfg.host = "0.0.0.0".to_string();
-    assert!(start(Arc::new(MockCore::default()), cfg).await.is_err());
+    assert!(start(Arc::new(MockCore::default()), cfg, None).await.is_err());
 
     let cfg = mock_config("");
-    assert!(start(Arc::new(MockCore::default()), cfg).await.is_err());
+    assert!(start(Arc::new(MockCore::default()), cfg, None).await.is_err());
 }
 
 #[tokio::test]
@@ -118,7 +135,7 @@ async fn tools_roundtrip_over_mcp() {
         ServiceExt as _,
     };
 
-    let server = start(Arc::new(MockCore::default()), mock_config("secret"))
+    let server = start(Arc::new(MockCore::default()), mock_config("secret"), None)
         .await
         .expect("start");
 
@@ -236,7 +253,7 @@ async fn wrong_token_cannot_initialize() {
         ServiceExt as _,
     };
 
-    let server = start(Arc::new(MockCore::default()), mock_config("secret"))
+    let server = start(Arc::new(MockCore::default()), mock_config("secret"), None)
         .await
         .expect("start");
     let config =
@@ -244,4 +261,115 @@ async fn wrong_token_cannot_initialize() {
     let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
     assert!(().serve(transport).await.is_err(), "wrong token must fail initialize");
     server.stop().await;
+}
+
+#[tokio::test]
+async fn confirmation_gate_executes_once_and_rolls_back_unhealthy_writes() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let core = Arc::new(MockCore::default());
+    let audit_dir = std::env::temp_dir().join(format!("mcp-gate-test-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&audit_dir).expect("mkdir");
+    let audit_path = audit_dir.join("audit.jsonl");
+
+    let server = start(core.clone(), mock_config("secret"), Some(&audit_path))
+        .await
+        .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    // 1. Destructive call registers a token and executes nothing.
+    let pending = client
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections");
+    assert_eq!(pending.is_error, Some(false));
+    let text = format!("{:?}", pending.content);
+    assert!(text.contains("confirmation_required"), "expected token: {text}");
+    assert!(
+        core.closed.lock().expect("closed").is_empty(),
+        "must not execute before confirm"
+    );
+
+    // Extract the token from the JSON text payload.
+    let payload_text = pending
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    let payload: Value = serde_json::from_str(&payload_text).expect("json payload");
+    let token = payload["token"].as_str().expect("token in payload").to_string();
+
+    // 2. Wrong token rejected; nothing executes.
+    let wrong = client
+        .call_tool(
+            CallToolRequestParams::new("confirm_action")
+                .with_arguments(json!({ "token": "nope" }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("confirm wrong");
+    assert_eq!(wrong.is_error, Some(true));
+    assert!(core.closed.lock().expect("closed").is_empty());
+
+    // 3. Correct token executes exactly once.
+    let confirmed = client
+        .call_tool(
+            CallToolRequestParams::new("confirm_action")
+                .with_arguments(json!({ "token": token }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("confirm");
+    assert_eq!(
+        confirmed.is_error,
+        Some(false),
+        "confirm failed: {:?}",
+        confirmed.content
+    );
+    assert_eq!(core.closed.lock().expect("closed").len(), 1);
+
+    let replay = client
+        .call_tool(
+            CallToolRequestParams::new("confirm_action")
+                .with_arguments(json!({ "token": token }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("confirm replay");
+    assert_eq!(replay.is_error, Some(true), "token must be single-use");
+    assert_eq!(core.closed.lock().expect("closed").len(), 1, "must not execute twice");
+
+    // 4. Guarded write: health check failure triggers rollback.
+    *core.fail_health_check.lock().expect("health") = true;
+    let before = core.mode.lock().expect("mode").clone();
+    let rolled = client
+        .call_tool(
+            CallToolRequestParams::new("switch_mode")
+                .with_arguments(json!({ "mode": "direct" }).as_object().expect("object").clone()),
+        )
+        .await;
+    assert!(rolled.is_err(), "unhealthy core must fail the write");
+    *core.fail_health_check.lock().expect("health") = false;
+    // The rollback re-applied the snapshot while health checks still failed,
+    // so the patch went through; the observable invariant is that the tool
+    // reported failure and the config still matches the pre-write snapshot
+    // (rollback restores the captured mode).
+    let after = core.mode.lock().expect("mode").clone();
+    assert_eq!(before, after, "rollback must restore the previous mode");
+
+    // 5. Audit log captured the whole flow.
+    client.cancel().await.expect("close client");
+    server.stop().await;
+    let raw = std::fs::read_to_string(&audit_path).expect("audit log");
+    assert!(raw.contains("close_all_connections"), "audit missing request: {raw}");
+    assert!(raw.contains("confirm_action"), "audit missing confirm: {raw}");
+    assert!(raw.contains("switch_mode"), "audit missing switch: {raw}");
+    assert!(raw.contains("rolled_back"), "audit missing rollback: {raw}");
+    assert!(!raw.contains("secret"), "audit must never contain the bearer token");
+    std::fs::remove_dir_all(&audit_dir).ok();
 }

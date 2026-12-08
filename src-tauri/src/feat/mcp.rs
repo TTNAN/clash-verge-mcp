@@ -66,6 +66,16 @@ impl CoreApi for MihomoCoreApi {
         Handle::mihomo().select_node_for_group(group, node).await?;
         Ok(())
     }
+
+    async fn close_all_connections(&self) -> Result<()> {
+        Handle::mihomo().close_all_connections().await?;
+        Ok(())
+    }
+
+    async fn close_connection(&self, id: &str) -> Result<()> {
+        Handle::mihomo().close_connection(id).await?;
+        Ok(())
+    }
 }
 
 fn config_path() -> Result<PathBuf> {
@@ -92,7 +102,8 @@ pub fn init_mcp_server() {
         match load_or_create_config() {
             Ok(config) if config.enabled => {
                 let port = config.port;
-                match clash_verge_mcp::start(Arc::new(MihomoCoreApi), config).await {
+                let audit_path = dirs::app_home_dir().ok().map(|dir| dir.join("mcp-audit.jsonl"));
+                match clash_verge_mcp::start(Arc::new(MihomoCoreApi), config, audit_path.as_deref()).await {
                     Ok(handle) => {
                         logging!(
                             info,
