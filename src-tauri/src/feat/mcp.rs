@@ -141,6 +141,19 @@ impl VergeApi for VergeAppApi {
         serde_json::to_value(logs).map_err(|e| anyhow::anyhow!(e.to_string()))
     }
 
+    async fn profile_content(&self, uid: &str) -> Result<String> {
+        crate::cmd::profile::read_profile_file(uid.into())
+            .await
+            .map_err(|e| anyhow::anyhow!(format!("{e:?}")))
+    }
+
+    async fn refresh_profile(&self, uid: &str) -> Result<serde_json::Value> {
+        crate::cmd::profile::update_profile(uid.into(), None)
+            .await
+            .map_err(|e| anyhow::anyhow!(format!("{e:?}")))?;
+        Ok(serde_json::json!({"refreshed": uid}))
+    }
+
     async fn switch_profile(&self, uid: &str) -> Result<serde_json::Value> {
         let outcome = crate::cmd::profile::patch_profiles_config_by_profile_index(uid.into())
             .await

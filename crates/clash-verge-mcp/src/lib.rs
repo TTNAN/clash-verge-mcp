@@ -121,6 +121,10 @@ pub trait VergeApi: Send + Sync + 'static {
     async fn runtime_yaml(&self) -> Result<String>;
     /// Recent core log lines captured by the app.
     async fn runtime_logs(&self) -> Result<serde_json::Value>;
+    /// Raw YAML content of a stored profile (contains subscription credentials).
+    async fn profile_content(&self, uid: &str) -> Result<String>;
+    /// Re-fetch a subscription profile from its URL and re-render if active.
+    async fn refresh_profile(&self, uid: &str) -> Result<serde_json::Value>;
 }
 
 /// Handle to a running MCP server instance.

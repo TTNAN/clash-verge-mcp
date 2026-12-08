@@ -23,6 +23,8 @@ pub enum PendingAction {
     RestartCore,
     /// Switch the active profile (app-level re-render + core reload).
     SwitchProfile(String),
+    /// Re-fetch a subscription profile from its URL.
+    RefreshProfile(String),
 }
 
 impl PendingAction {
@@ -34,6 +36,7 @@ impl PendingAction {
             Self::FlushDns => "flush the DNS cache".to_string(),
             Self::RestartCore => "restart the core (every connection drops)".to_string(),
             Self::SwitchProfile(uid) => format!("switch the active profile to {uid}"),
+            Self::RefreshProfile(uid) => format!("re-fetch subscription profile {uid} from its URL"),
         }
     }
 }
