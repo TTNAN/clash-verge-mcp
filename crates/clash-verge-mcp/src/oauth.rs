@@ -326,7 +326,11 @@ pub struct AuthorizeQuery {
     state: Option<String>,
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
+    /// Accepted for forward compatibility; all tokens carry full scope.
+    #[allow(dead_code)]
     scope: Option<String>,
+    /// RFC 8707 resource indicator; accepted but not enforced (single audience).
+    #[allow(dead_code)]
     resource: Option<String>,
 }
 
