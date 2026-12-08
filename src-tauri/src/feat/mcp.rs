@@ -198,7 +198,8 @@ impl VergeApi for VergeAppApi {
     }
 
     async fn change_mode(&self, mode: &str) -> Result<()> {
-        crate::feat::change_clash_mode(mode.to_string())
+        // clash.rs aliases String to tristr::TriStr.
+        crate::feat::change_clash_mode(mode.to_string().into())
             .await
             .map_err(|e| anyhow::anyhow!(e))
     }
