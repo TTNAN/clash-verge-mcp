@@ -7,6 +7,7 @@
 mod audit;
 mod auth;
 mod confirm;
+mod oauth;
 mod scenes;
 mod server;
 
@@ -22,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use audit::AuditLog;
 pub use confirm::{ConfirmationStore, PendingAction};
+pub use oauth::OAuthServer;
 pub use scenes::{Scene, SceneStore};
 
 /// Every tool the server registers, for status surfaces (settings page).
@@ -88,6 +90,14 @@ pub struct McpConfig {
     /// Where named scenes are stored (JSON). None disables scene tools.
     #[serde(default)]
     pub scenes_path: Option<std::path::PathBuf>,
+    /// Serve OAuth 2.1 endpoints (DCR + consent + token) so cloud clients
+    /// such as ChatGPT workspace connectors can sign in. Defaults to true.
+    #[serde(default = "default_oauth_enabled")]
+    pub oauth_enabled: bool,
+}
+
+const fn default_oauth_enabled() -> bool {
+    true
 }
 
 impl Default for McpConfig {
@@ -100,6 +110,7 @@ impl Default for McpConfig {
             require_confirmation: true,
             scenes_path: None,
             confirmation_ttl_secs: 120,
+            oauth_enabled: true,
         }
     }
 }
@@ -233,11 +244,40 @@ pub async fn start(
         StreamableHttpServerConfig::default().with_cancellation_token(shutdown.child_token()),
     );
 
-    let token: Arc<str> = Arc::from(config.token.as_str());
+    let oauth = oauth::OAuthServer::load(audit.map(|p| p.with_file_name("oauth.json")).as_deref())
+        .context("load OAuth state")?;
+    let oauth = Arc::new(oauth);
+
+    let auth_state = auth::AuthState {
+        token: Arc::from(config.token.as_str()),
+        oauth: Arc::clone(&oauth),
+    };
     let router = Router::new()
         .route_service("/mcp", service)
         .route("/healthz", get(|| async { "ok" }))
-        .layer(middleware::from_fn_with_state(token, auth::require_bearer));
+        .layer(middleware::from_fn_with_state(auth_state, auth::require_bearer));
+
+    let router = if config.oauth_enabled {
+        let oauth_routes = Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(oauth::authorization_server_metadata),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(oauth::protected_resource_metadata),
+            )
+            .route("/oauth/register", axum::routing::post(oauth::register))
+            .route(
+                "/oauth/authorize",
+                get(oauth::authorize_get).post(oauth::authorize_post),
+            )
+            .route("/oauth/token", axum::routing::post(oauth::token))
+            .with_state(oauth);
+        router.merge(oauth_routes)
+    } else {
+        router
+    };
 
     let listener = tokio::net::TcpListener::bind((bind_ip, config.port))
         .await

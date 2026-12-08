@@ -182,6 +182,7 @@ fn mock_config(token: &str) -> McpConfig {
             std::process::id(),
             SCENE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ))),
+        oauth_enabled: true,
     }
 }
 
@@ -645,4 +646,154 @@ async fn confirmation_gate_executes_once_and_rolls_back_unhealthy_writes() {
     assert!(raw.contains("rolled_back"), "audit missing rollback: {raw}");
     assert!(!raw.contains("secret"), "audit must never contain the bearer token");
     std::fs::remove_dir_all(&audit_dir).ok();
+}
+
+#[tokio::test]
+async fn oauth_full_flow() {
+    let audit_dir = std::env::temp_dir().join(format!("mcp-oauth-test-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&audit_dir).expect("mkdir");
+    let audit_path = audit_dir.join("audit.jsonl");
+    let server = start(
+        Arc::new(MockCore::default()),
+        None,
+        mock_config("static-token"),
+        Some(&audit_path),
+    )
+    .await
+    .expect("server starts");
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+
+    // Discovery metadata.
+    let meta: Value = client
+        .get(format!("{base}/.well-known/oauth-authorization-server"))
+        .send()
+        .await
+        .expect("metadata")
+        .json()
+        .await
+        .expect("metadata json");
+    assert_eq!(meta["token_endpoint"], format!("{base}/oauth/token"));
+
+    // Dynamic client registration.
+    let reg: Value = client
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({ "redirect_uris": ["http://localhost:8765/callback"] }))
+        .send()
+        .await
+        .expect("register")
+        .json()
+        .await
+        .expect("register json");
+    let client_id = reg["client_id"].as_str().expect("client_id").to_string();
+
+    // Consent POST with the RFC 7636 appendix-B verifier/challenge pair.
+    let auth = client
+        .post(format!("{base}/oauth/authorize"))
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://localhost:8765/callback"),
+            ("response_type", "code"),
+            ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"),
+            ("code_challenge_method", "S256"),
+            ("state", "xyz"),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .expect("authorize");
+    assert_eq!(auth.status(), 303);
+    let location = auth
+        .headers()
+        .get("location")
+        .expect("redirect")
+        .to_str()
+        .expect("header")
+        .to_string();
+    let code = location
+        .split("code=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .expect("code in redirect")
+        .to_string();
+    assert!(location.contains("state=xyz"));
+
+    // Token exchange.
+    let tok: Value = client
+        .post(format!("{base}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "http://localhost:8765/callback"),
+            ("code", code.as_str()),
+            ("code_verifier", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        ])
+        .send()
+        .await
+        .expect("token")
+        .json()
+        .await
+        .expect("token json");
+    let access = tok["access_token"].as_str().expect("access token").to_string();
+    let refresh = tok["refresh_token"].as_str().expect("refresh token").to_string();
+
+    // OAuth token unlocks the protected routes; garbage does not.
+    let ok = client
+        .get(format!("{base}/healthz"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .expect("healthz");
+    assert_eq!(ok.status(), 200);
+    let denied = client.get(format!("{base}/healthz")).send().await.expect("healthz");
+    assert_eq!(denied.status(), 401);
+    assert!(denied
+        .headers()
+        .get("www-authenticate")
+        .expect("challenge header")
+        .to_str()
+        .expect("header")
+        .contains("resource_metadata="));
+
+    // Refresh rotates; the old refresh token is spent.
+    let rotated: Value = client
+        .post(format!("{base}/oauth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id.as_str()),
+            ("refresh_token", refresh.as_str()),
+        ])
+        .send()
+        .await
+        .expect("refresh")
+        .json()
+        .await
+        .expect("refresh json");
+    assert!(rotated["access_token"].as_str().is_some());
+    let spent = client
+        .post(format!("{base}/oauth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id.as_str()),
+            ("refresh_token", refresh.as_str()),
+        ])
+        .send()
+        .await
+        .expect("spent refresh");
+    assert_eq!(spent.status(), 400);
+
+    // Static token still works alongside OAuth.
+    let static_ok = client
+        .get(format!("{base}/healthz"))
+        .bearer_auth("static-token")
+        .send()
+        .await
+        .expect("healthz");
+    assert_eq!(static_ok.status(), 200);
+
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(&audit_dir);
 }
