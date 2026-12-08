@@ -91,7 +91,11 @@ pub async fn change_clash_mode(mode: String) -> Result<(), String> {
         clash.data_arc().save_config().await
     };
     if let Err(err) = save_result {
-        logging!(error, Type::Core, "persist clash mode failed: {err:#}; rolling back core mode");
+        logging!(
+            error,
+            Type::Core,
+            "persist clash mode failed: {err:#}; rolling back core mode"
+        );
         let rollback = match &old_mode {
             Some(old) => match handle::Handle::mihomo()
                 .patch_base_config(&serde_json::json!({ "mode": old }))

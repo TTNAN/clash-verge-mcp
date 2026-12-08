@@ -326,7 +326,7 @@ async fn state_with(config: McpConfig) -> McpStateView {
         port: config.port,
         token: config.token,
         running: guard.is_some(),
-        bind_addr: guard.as_ref().map(|h| h.addr.to_string()),
+        bind_addr: guard.as_ref().map(|(_, handle)| handle.addr.to_string()),
         tool_count: clash_verge_mcp::TOOL_NAMES.len() as u32,
         tools: clash_verge_mcp::TOOL_NAMES.iter().map(|s| (*s).to_string()).collect(),
         audit_path: dirs::app_home_dir()
