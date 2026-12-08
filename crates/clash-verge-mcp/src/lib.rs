@@ -4,7 +4,9 @@
 //! by the running Mihomo core, and this crate serves MCP over Streamable HTTP
 //! on 127.0.0.1 with bearer-token authentication.
 
+mod audit;
 mod auth;
+mod confirm;
 mod server;
 
 use std::net::SocketAddr;
@@ -17,6 +19,8 @@ use rmcp::transport::streamable_http_server::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub use audit::AuditLog;
+pub use confirm::{ConfirmationStore, PendingAction};
 pub use server::ClashVergeMcp;
 
 /// Generate a fresh random bearer token for first-run configuration.
@@ -36,6 +40,10 @@ pub struct McpConfig {
     pub port: u16,
     /// Bearer token required in the `Authorization` header.
     pub token: String,
+    /// Destructive operations require a single-use confirmation token.
+    pub require_confirmation: bool,
+    /// Seconds a confirmation token stays valid.
+    pub confirmation_ttl_secs: u64,
 }
 
 impl Default for McpConfig {
@@ -45,6 +53,8 @@ impl Default for McpConfig {
             host: "127.0.0.1".to_string(),
             port: 39127,
             token: generate_token(),
+            require_confirmation: true,
+            confirmation_ttl_secs: 120,
         }
     }
 }
@@ -76,6 +86,10 @@ pub trait CoreApi: Send + Sync + 'static {
     async fn delay_group(&self, group: &str, test_url: &str, timeout_ms: u32) -> Result<serde_json::Value>;
     /// Select a node in a group (`PUT /proxies/:group` with `{"name": node}`).
     async fn select_node(&self, group: &str, node: &str) -> Result<()>;
+    /// Close every live connection (`DELETE /connections`). Destructive.
+    async fn close_all_connections(&self) -> Result<()>;
+    /// Close one connection (`DELETE /connections/:id`). Destructive.
+    async fn close_connection(&self, id: &str) -> Result<()>;
 }
 
 /// Handle to a running MCP server instance.
@@ -94,7 +108,13 @@ impl McpServerHandle {
 }
 
 /// Start the MCP server. Fails on non-loopback hosts and on empty tokens.
-pub async fn start(core: Arc<dyn CoreApi>, config: McpConfig) -> Result<McpServerHandle> {
+///
+/// `audit` is the JSONL audit-log path; `None` disables audit logging.
+pub async fn start(
+    core: Arc<dyn CoreApi>,
+    config: McpConfig,
+    audit: Option<&std::path::Path>,
+) -> Result<McpServerHandle> {
     if config.token.is_empty() {
         anyhow::bail!("MCP bearer token must not be empty");
     }
@@ -106,10 +126,23 @@ pub async fn start(core: Arc<dyn CoreApi>, config: McpConfig) -> Result<McpServe
         anyhow::bail!("MCP server only binds to loopback, got {}", config.host);
     }
 
+    let audit_log = match audit {
+        Some(path) => Some(AuditLog::new(path).with_context(|| format!("open audit log {}", path.display()))?),
+        None => None,
+    };
+    let shared = server::SharedState {
+        core,
+        confirmations: ConfirmationStore::default(),
+        audit: audit_log,
+        require_confirmation: config.require_confirmation,
+        confirmation_ttl: std::time::Duration::from_secs(config.confirmation_ttl_secs.max(5)),
+    };
+    let shared = Arc::new(shared);
+
     let shutdown = CancellationToken::new();
-    let service_core = Arc::clone(&core);
+    let service_state = Arc::clone(&shared);
     let service = StreamableHttpService::new(
-        move || Ok(ClashVergeMcp::new(Arc::clone(&service_core))),
+        move || Ok(ClashVergeMcp::new(Arc::clone(&service_state))),
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default().with_cancellation_token(shutdown.child_token()),
     );
