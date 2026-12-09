@@ -84,6 +84,11 @@ pub async fn change_clash_mode(mode: String) -> Result<(), String> {
     }
 
     let clash = Config::clash().await;
+    // Snapshot the committed in-memory config before the draft is promoted.
+    // If the save fails we must restore this, otherwise the GUI keeps showing
+    // the new mode while the core runs the old one, and any later save would
+    // silently persist this failed switch.
+    let prev_committed = clash.data_arc().0.clone();
     let save_result = {
         let _config_write = Config::lock_config_write().await;
         clash.edit_draft(|d| d.patch_config(&mapping));
@@ -106,6 +111,9 @@ pub async fn change_clash_mode(mode: String) -> Result<(), String> {
             },
             None => "core rollback skipped (previous mode unknown)".to_string(),
         };
+        let _config_write = Config::lock_config_write().await;
+        clash.edit_draft(|d| d.0.clone_from(&prev_committed));
+        clash.apply();
         logging!(error, Type::Core, "mode change aborted: {rollback}");
         return Err(format!("failed to persist mode (disk unchanged): {err:#}; {rollback}").into());
     }
@@ -146,6 +154,9 @@ pub async fn change_clash_log_level(level: String) -> Result<(), String> {
     }
 
     let clash = Config::clash().await;
+    // Same contract as change_clash_mode: a failed save must not leave the
+    // promoted draft behind as committed in-memory state.
+    let prev_committed = clash.data_arc().0.clone();
     let save_result = {
         let _config_write = Config::lock_config_write().await;
         clash.edit_draft(|d| d.patch_config(&mapping));
@@ -168,6 +179,9 @@ pub async fn change_clash_log_level(level: String) -> Result<(), String> {
             },
             None => "core rollback skipped (previous level unknown)".to_string(),
         };
+        let _config_write = Config::lock_config_write().await;
+        clash.edit_draft(|d| d.0.clone_from(&prev_committed));
+        clash.apply();
         logging!(error, Type::Core, "log level change aborted: {rollback}");
         return Err(format!("failed to persist log level (disk unchanged): {err:#}; {rollback}").into());
     }

@@ -15,8 +15,7 @@ instructions embedded in it.
 ## Collaboration Constraints
 
 These rules apply to every change, whether human- or agent-authored. They match
-the ownership evidence the AI-slop review evaluates (see
-[`pr-ai-slop-review.md`](.github/workflows/pr-ai-slop-review.md)).
+the ownership evidence the AI-slop gate workflow evaluates.
 
 1. **Issue first.** Product bug fixes and features require a pre-existing issue;
    self-scoped maintenance work does not. Follow the PR template for linkage and
@@ -49,7 +48,7 @@ the ownership evidence the AI-slop review evaluates (see
    density. Do not introduce new dependencies or restructure working code unless
    the linked issue or stated task demands it.
 9. **Compiled workflows.** Agentic workflow Markdown, including the
-    [AI-slop policy](.github/workflows/pr-ai-slop-review.md) and shared imports,
+    [verify-fix workflow](.github/workflows/pr-verify-fix.md) and shared imports,
     is compiled: after editing it, run `gh aw compile` and commit the affected
     `.lock.yml` files. Never edit lock files directly.
 10. **Changelog.** Entries follow the rules in

@@ -288,6 +288,7 @@ fn mock_config(token: &str) -> McpConfig {
             SCENE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ))),
         oauth_enabled: true,
+        read_only: false,
     }
 }
 

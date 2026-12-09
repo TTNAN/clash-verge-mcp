@@ -42,6 +42,19 @@ try {
   )
   if (check) {
     if (!formatted.equals(fs.readFileSync(BINDINGS))) {
+      const a = fs.readFileSync(BINDINGS, 'utf8').split('\n')
+      const b = formatted.toString('utf8').split('\n')
+      console.error('--- committed (src/services/bindings.ts)')
+      console.error('+++ generated')
+      const max = Math.max(a.length, b.length)
+      let shown = 0
+      for (let i = 0; i < max && shown < 60; i++) {
+        if (a[i] !== b[i]) {
+          if (a[i] !== undefined) console.error(`- ${a[i]}`)
+          if (b[i] !== undefined) console.error(`+ ${b[i]}`)
+          shown++
+        }
+      }
       console.error(
         'IPC bindings are out of date. Run pnpm gen:contract and commit the generated file.',
       )

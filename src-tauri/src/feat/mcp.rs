@@ -301,20 +301,25 @@ impl VergeApi for VergeAppApi {
     async fn delete_custom_rule(&self, rule: &str) -> Result<serde_json::Value> {
         let mut mapping = read_merge_mapping().await?;
         let mut removed = false;
+        // Edit both lists in memory first, then persist once: two separate
+        // writes could leave one list updated and the other not when the
+        // second write failed, while the tool reported an error.
         for key in ["prepend-rules", "append-rules"] {
             let mut rules = merge_rule_list(&mapping, key);
             let before = rules.len();
             rules.retain(|r| r != rule);
             if rules.len() < before {
                 removed = true;
-                write_merge_rules(&mut mapping, key, rules).await?;
-                // Re-read for the second list so both edits apply sequentially.
-                mapping = read_merge_mapping().await?;
+                mapping.insert(
+                    serde_yaml_ng::Value::from(key),
+                    serde_yaml_ng::Value::Sequence(rules.into_iter().map(serde_yaml_ng::Value::from).collect()),
+                );
             }
         }
         if !removed {
             anyhow::bail!("rule not found in custom rules: {rule}");
         }
+        save_merge_mapping(&mapping).await?;
         Ok(serde_json::json!({ "deleted": rule }))
     }
 }
@@ -332,8 +337,9 @@ fn load_or_create_config() -> Result<McpConfig> {
         return Ok(config);
     }
     let config = McpConfig::default();
-    let raw = serde_json::to_string_pretty(&config)?;
-    std::fs::write(&path, raw).with_context(|| format!("write {}", path.display()))?;
+    // save_config creates the file 0600 from the first write (it holds the
+    // bearer token), with no world-readable window.
+    save_config(&config)?;
     Ok(config)
 }
 
@@ -369,12 +375,25 @@ async fn launch(mut config: McpConfig) -> Result<clash_verge_mcp::McpServerHandl
 fn save_config(config: &McpConfig) -> Result<()> {
     let path = config_path()?;
     let raw = serde_json::to_string_pretty(config)?;
-    std::fs::write(&path, raw).with_context(|| format!("write {}", path.display()))?;
+    // Create the file 0600 from the start (it holds the bearer token); the
+    // previous write-then-chmod left a window where a fresh file was
+    // world-readable.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("write {}", path.display()))?;
+        file.write_all(raw.as_bytes())
+            .with_context(|| format!("write {}", path.display()))?;
     }
+    #[cfg(not(unix))]
+    std::fs::write(&path, raw).with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 
@@ -418,6 +437,9 @@ pub struct McpStateView {
     pub tool_count: u32,
     pub tools: Vec<String>,
     pub audit_path: Option<String>,
+    pub oauth_enabled: bool,
+    pub require_confirmation: bool,
+    pub read_only: bool,
 }
 
 /// One parsed line of the JSONL audit log.
@@ -446,6 +468,9 @@ async fn state_with(config: McpConfig) -> McpStateView {
         audit_path: dirs::app_home_dir()
             .ok()
             .map(|d| d.join("mcp-audit.jsonl").to_string_lossy().into_owned()),
+        oauth_enabled: config.oauth_enabled,
+        require_confirmation: config.require_confirmation,
+        read_only: config.read_only,
     }
 }
 
@@ -487,6 +512,30 @@ pub async fn apply_mcp_config(enabled: bool, port: u16) -> Result<McpStateView> 
                 return Err(e);
             }
         }
+    }
+    drop(guard);
+    mcp_state().await
+}
+
+/// Apply the oauth/confirmation/read-only switches; restarts the server when
+/// it is running (all three are consumed at server start).
+pub async fn apply_mcp_options(
+    oauth_enabled: bool,
+    require_confirmation: bool,
+    read_only: bool,
+) -> Result<McpStateView> {
+    let mut config = load_or_create_config()?;
+    config.oauth_enabled = oauth_enabled;
+    config.require_confirmation = require_confirmation;
+    config.read_only = read_only;
+    save_config(&config)?;
+
+    let token = config.token.clone();
+    let mut guard = handle_slot().lock().await;
+    if let Some((_, handle)) = guard.take() {
+        handle.stop().await;
+        let handle = launch(config).await?;
+        *guard = Some((token, handle));
     }
     drop(guard);
     mcp_state().await
@@ -589,6 +638,10 @@ async fn write_merge_rules(
         serde_yaml_ng::Value::from(key),
         serde_yaml_ng::Value::Sequence(rules.into_iter().map(serde_yaml_ng::Value::from).collect()),
     );
+    save_merge_mapping(mapping).await
+}
+
+async fn save_merge_mapping(mapping: &serde_yaml_ng::Mapping) -> Result<serde_json::Value> {
     let yaml = serde_yaml_ng::to_string(mapping).context("serialize the Merge profile")?;
     let outcome = crate::cmd::save_profile::save_profile_file(MERGE_UID.into(), Some(yaml))
         .await

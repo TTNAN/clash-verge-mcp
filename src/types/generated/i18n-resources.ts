@@ -1456,7 +1456,13 @@ export interface TranslationResources {
           }
           title: string
           toggles: {
+            confirmation: string
+            confirmationHint: string
             enable: string
+            oauth: string
+            oauthHint: string
+            readOnly: string
+            readOnlyHint: string
           }
         }
         proxyControl: {

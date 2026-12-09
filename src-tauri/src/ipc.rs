@@ -97,6 +97,7 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
             cmd::check_media_unlock_item,
             cmd::get_mcp_state,
             cmd::set_mcp_config,
+            cmd::set_mcp_options,
             cmd::regenerate_mcp_token,
             cmd::get_mcp_audit_tail,
         ])

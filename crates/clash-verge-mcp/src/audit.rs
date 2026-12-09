@@ -65,7 +65,7 @@ impl AuditLog {
         };
         line.push('\n');
         let write_result = {
-            let mut guard = self.file.lock().expect("audit lock");
+            let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
             match guard.as_mut() {
                 Some(file) => file.write_all(line.as_bytes()).and_then(|_| file.flush()),
                 None => return,

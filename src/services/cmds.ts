@@ -44,6 +44,14 @@ export async function setMcpConfig(enabled: boolean, port: number) {
   return commands.setMcpConfig(enabled, port)
 }
 
+export async function setMcpOptions(
+  oauthEnabled: boolean,
+  requireConfirmation: boolean,
+  readOnly: boolean,
+) {
+  return commands.setMcpOptions(oauthEnabled, requireConfirmation, readOnly)
+}
+
 export async function regenerateMcpToken() {
   return commands.regenerateMcpToken()
 }

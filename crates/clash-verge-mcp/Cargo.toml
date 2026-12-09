@@ -10,8 +10,9 @@ publish = false
 [dependencies]
 rmcp = { version = "3.12", features = ["transport-streamable-http-server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
+regex-lite = "0.1"
 async-trait = "0.1.92"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

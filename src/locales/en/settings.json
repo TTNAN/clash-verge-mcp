@@ -156,7 +156,13 @@
     "mcp": {
       "title": "MCP Server",
       "toggles": {
-        "enable": "Enable MCP Server"
+        "enable": "Enable MCP Server",
+        "oauth": "OAuth Sign-In",
+        "oauthHint": "For cloud clients such as ChatGPT connectors; requires the bearer token at consent",
+        "confirmation": "Require Confirmation",
+        "confirmationHint": "Destructive and write tools return a one-time token that must be confirmed",
+        "readOnly": "Read-Only Mode",
+        "readOnlyHint": "Only query tools work; every write is rejected. For untrusted clients"
       },
       "fields": {
         "port": "Listen Port",

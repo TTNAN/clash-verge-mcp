@@ -105,12 +105,18 @@ pub struct McpConfig {
     /// enable it only when a cloud client actually needs it.
     #[serde(default)]
     pub oauth_enabled: bool,
+    /// Read-only mode: only query tools are served; every write tool is
+    /// rejected. For exposing the server to external or untrusted clients.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl Default for McpConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // Off by default: the server only starts after the user flips the
+            // switch on the MCP settings page, matching the README flow.
+            enabled: false,
             host: "127.0.0.1".to_string(),
             port: 39127,
             token: generate_token(),
@@ -118,6 +124,7 @@ impl Default for McpConfig {
             scenes_path: None,
             confirmation_ttl_secs: 120,
             oauth_enabled: false,
+            read_only: false,
         }
     }
 }
@@ -265,6 +272,7 @@ pub async fn start(
         scenes: config.scenes_path.clone().map(SceneStore::new),
         require_confirmation: config.require_confirmation,
         confirmation_ttl: std::time::Duration::from_secs(config.confirmation_ttl_secs.max(5)),
+        read_only: config.read_only,
     };
     let shared = Arc::new(shared);
 

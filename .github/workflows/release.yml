@@ -239,6 +239,17 @@ jobs:
           pnpm i
           pnpm run prebuild ${{ matrix.target }}
 
+      - name: Build and stage the standalone CLI
+        shell: bash
+        run: |
+          cargo build --release -p clash-verge-cli --target ${{ matrix.target }}
+          EXT=""; [[ "${{ matrix.os }}" == "windows-latest" ]] && EXT=".exe"
+          cp "target/${{ matrix.target }}/release/clash-verge-cli${EXT}" "clash-verge-cli-${{ matrix.target }}${EXT}"
+          if [[ -n "$EXT" ]]; then
+            mkdir -p src-tauri/resources
+            cp "target/${{ matrix.target }}/release/clash-verge-cli.exe" src-tauri/resources/clash-verge-cli.exe
+          fi
+
       - name: Tauri build
         uses: tauri-apps/tauri-action@v1.0.0
         env:
@@ -262,6 +273,14 @@ jobs:
           tauriScript: pnpm
           args: --target ${{ matrix.target }}
           uploadUpdaterJson: ${{ needs.prepare_release.outputs.channel == 'stable' }}
+
+      - name: Upload the CLI to the release
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: clash-verge-cli-${{ matrix.target }}*
 
       - name: Attest Windows bundles
         if: matrix.os == 'windows-latest'
@@ -475,6 +494,13 @@ jobs:
           Expand .\Microsoft.WebView2.FixedVersionRuntime.133.0.3065.92.${{ matrix.arch }}.cab -F:* ./src-tauri
           Remove-Item .\src-tauri\tauri.windows.conf.json
           Rename-Item .\src-tauri\webview2.${{ matrix.arch }}.json tauri.windows.conf.json
+
+      - name: Build and stage the standalone CLI
+        shell: bash
+        run: |
+          mkdir -p src-tauri/resources
+          cargo build --release -p clash-verge-cli --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/clash-verge-cli.exe" src-tauri/resources/clash-verge-cli.exe
 
       - name: Tauri build
         uses: tauri-apps/tauri-action@v1.0.0

@@ -33,11 +33,19 @@ USAGE:
 
 OPTIONS:
     --addr <URL>     MCP server address (default: {DEFAULT_ADDR})
-    --token <TOKEN>  Bearer token (overrides --config)
     --config <PATH>  Path to mcp.json (reads host, port and token)
+    --token <TOKEN>  Bearer token. Avoid: it lands in your shell history.
+                     Prefer the CLASH_VERGE_MCP_TOKEN env var or mcp.json.
+
+Without --config/--token, the CLI auto-loads mcp.json from the app's data
+directory (the file Clash Verge itself writes):
+    Windows: %APPDATA%\\io.github.clash-verge-rev.clash-verge-rev\\mcp.json
+    macOS:   ~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/mcp.json
+    Linux:   $XDG_DATA_HOME/io.github.clash-verge-rev.clash-verge-rev/mcp.json
+             (or ~/.local/share/...)
 
 EXAMPLES:
-    clash-verge-cli --config ~/.config/clash-verge/mcp.json tools
+    clash-verge-cli tools
     clash-verge-cli get_mode
     clash-verge-cli switch_mode '{{\"mode\": \"global\"}}'
     clash-verge-cli set_log_level '{{\"level\": \"debug\"}}'
@@ -75,7 +83,49 @@ fn parse_args() -> Result<Options> {
     Ok(opts)
 }
 
+/// Candidate mcp.json locations, in the same dirs the app writes to (release
+/// id first, dev id second). Uses env vars only, no extra dependency.
+fn default_config_candidates() -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            roots.push(std::path::PathBuf::from(appdata));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push(std::path::PathBuf::from(home).join("Library/Application Support"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            roots.push(std::path::PathBuf::from(xdg));
+        } else if let Ok(home) = std::env::var("HOME") {
+            roots.push(std::path::PathBuf::from(home).join(".local/share"));
+        }
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        for app_id in [
+            "io.github.clash-verge-rev.clash-verge-rev",
+            "io.github.clash-verge-rev.clash-verge-rev.dev",
+        ] {
+            out.push(root.join(app_id).join("mcp.json"));
+        }
+    }
+    out
+}
+
 fn apply_config_file(opts: &mut Options) -> Result<()> {
+    if opts.config.is_none() && opts.token.is_none() && std::env::var("CLASH_VERGE_MCP_TOKEN").is_err() {
+        // Auto-discover the mcp.json the running app wrote.
+        if let Some(found) = default_config_candidates().into_iter().find(|p| p.is_file()) {
+            opts.config = Some(found.display().to_string());
+        }
+    }
     let Some(path) = &opts.config else { return Ok(()) };
     let raw = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
     let cfg: clash_verge_mcp::McpConfig = serde_json::from_str(&raw).with_context(|| format!("parse {path}"))?;
@@ -102,7 +152,7 @@ async fn main() -> Result<()> {
         .token
         .clone()
         .or_else(|| std::env::var("CLASH_VERGE_MCP_TOKEN").ok())
-        .context("no token: pass --token, --config, or set CLASH_VERGE_MCP_TOKEN")?;
+        .context("no token: run where the app's mcp.json exists, pass --config, or set CLASH_VERGE_MCP_TOKEN (avoid --token, it lands in shell history)")?;
 
     let uri = format!("{}/mcp", opts.addr.trim_end_matches('/'));
     let transport = StreamableHttpClientTransport::with_client(

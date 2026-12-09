@@ -3,6 +3,8 @@ import {
   Autocomplete,
   Box,
   Button,
+  Checkbox,
+  FormControlLabel,
   IconButton,
   List,
   ListItem,
@@ -294,6 +296,19 @@ export const CustomRulesDialog = ({ open, onClose }: Props) => {
         >
           {t('rules.page.custom.form.add')}
         </Button>
+        {ruleType.noResolve && (
+          <FormControlLabel
+            control={
+              <Checkbox
+                size="small"
+                checked={noResolve}
+                onChange={(e) => setNoResolve(e.target.checked)}
+              />
+            }
+            label={t('rules.modals.editor.form.toggles.noResolve')}
+            sx={{ alignSelf: 'center' }}
+          />
+        )}
       </Box>
 
       {loaded &&

@@ -16,6 +16,7 @@ import {
   getMcpState,
   regenerateMcpToken,
   setMcpConfig,
+  setMcpOptions,
 } from '@/services/cmds'
 import type { McpAuditEntryView, McpStateView } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
@@ -78,6 +79,27 @@ const SettingMcp = ({ onError }: Props) => {
     }
   })
 
+  const applyOptions = useLockFn(
+    async (
+      patch: Partial<
+        Pick<
+          McpStateView,
+          'oauth_enabled' | 'require_confirmation' | 'read_only'
+        >
+      >,
+    ) => {
+      if (!state) return
+      const merged = { ...state, ...patch }
+      const next = await setMcpOptions(
+        merged.oauth_enabled,
+        merged.require_confirmation,
+        merged.read_only,
+      )
+      setState(next)
+      showNotice.success('settings.sections.mcp.feedback.updated', 1000)
+    },
+  )
+
   const onCopyToken = useLockFn(async () => {
     if (!state) return
     await navigator.clipboard.writeText(state.token)
@@ -138,6 +160,88 @@ const SettingMcp = ({ onError }: Props) => {
           }}
           slotProps={{ htmlInput: { inputMode: 'numeric' } }}
         />
+      </SettingItem>
+
+      <SettingItem
+        data-setting-target="settings.sections.mcp.toggles.confirmation"
+        label={t('settings.sections.mcp.toggles.confirmation')}
+        secondary={t('settings.sections.mcp.toggles.confirmationHint')}
+      >
+        <GuardState
+          value={state?.require_confirmation ?? true}
+          valueProps="checked"
+          onCatch={onError}
+          onFormat={switchChangeValue}
+          onChange={(v) => {
+            setState((prev) =>
+              prev ? { ...prev, require_confirmation: v } : prev,
+            )
+          }}
+          onGuard={async (v) => {
+            try {
+              await applyOptions({ require_confirmation: v })
+            } catch (err) {
+              setState((prev) =>
+                prev ? { ...prev, require_confirmation: !v } : prev,
+              )
+              throw err
+            }
+          }}
+        >
+          <Switch edge="end" />
+        </GuardState>
+      </SettingItem>
+
+      <SettingItem
+        data-setting-target="settings.sections.mcp.toggles.oauth"
+        label={t('settings.sections.mcp.toggles.oauth')}
+        secondary={t('settings.sections.mcp.toggles.oauthHint')}
+      >
+        <GuardState
+          value={state?.oauth_enabled ?? false}
+          valueProps="checked"
+          onCatch={onError}
+          onFormat={switchChangeValue}
+          onChange={(v) => {
+            setState((prev) => (prev ? { ...prev, oauth_enabled: v } : prev))
+          }}
+          onGuard={async (v) => {
+            try {
+              await applyOptions({ oauth_enabled: v })
+            } catch (err) {
+              setState((prev) => (prev ? { ...prev, oauth_enabled: !v } : prev))
+              throw err
+            }
+          }}
+        >
+          <Switch edge="end" />
+        </GuardState>
+      </SettingItem>
+
+      <SettingItem
+        data-setting-target="settings.sections.mcp.toggles.readOnly"
+        label={t('settings.sections.mcp.toggles.readOnly')}
+        secondary={t('settings.sections.mcp.toggles.readOnlyHint')}
+      >
+        <GuardState
+          value={state?.read_only ?? false}
+          valueProps="checked"
+          onCatch={onError}
+          onFormat={switchChangeValue}
+          onChange={(v) => {
+            setState((prev) => (prev ? { ...prev, read_only: v } : prev))
+          }}
+          onGuard={async (v) => {
+            try {
+              await applyOptions({ read_only: v })
+            } catch (err) {
+              setState((prev) => (prev ? { ...prev, read_only: !v } : prev))
+              throw err
+            }
+          }}
+        >
+          <Switch edge="end" />
+        </GuardState>
       </SettingItem>
 
       <SettingItem
@@ -241,7 +345,8 @@ const SettingMcp = ({ onError }: Props) => {
         <Box sx={{ px: 2, pb: 1 }}>
           {audit.map((entry) => (
             <Typography
-              key={`${entry.ts_unix}-${entry.tool}-${entry.args.length}`}
+              // args + outcome included: rapid identical calls can share a second
+              key={`${entry.ts_unix}-${entry.tool}-${entry.outcome}-${entry.args}`}
               variant="caption"
               component="div"
               sx={{
