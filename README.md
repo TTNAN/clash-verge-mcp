@@ -47,7 +47,7 @@
 | `Clash.Verge_*.deb` / `Clash.Verge-*.rpm` | Linux（amd64 / arm64 / armhf） |
 | `clash-verge-cli-<目标平台>[.exe]` | 独立命令行工具 clash-verge-cli |
 
-Windows 安装包已内置 clash-verge-cli，装好后位于安装目录的 `resources\clash-verge-cli.exe`（未加入 PATH，可直接在该目录运行，或自行把该目录加入 PATH）。Linux / macOS 用户可从 Release 页单独下载 CLI。CLI 不带参数运行时会自动读取应用数据目录下的 `mcp.json`（Windows `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\`、macOS `~/Library/Application Support/`、Linux `~/.local/share/` 同名目录），无需手动传令牌；也可用 `CLASH_VERGE_MCP_TOKEN` 环境变量。不建议使用 `--token` 参数，令牌会留在 shell 历史里。
+Windows 安装包已内置 clash-verge-cli，装好后位于安装目录的 `resources\clash-verge-cli.exe`（未加入 PATH，可直接在该目录运行，或自行把该目录加入 PATH）。macOS 用户及 Linux x64 用户可从 Release 页单独下载 CLI（Linux ARM64 暂无 CLI 构建，仅提供应用本体）。CLI 不带参数运行时会自动读取应用数据目录下的 `mcp.json`（Windows `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\`、macOS `~/Library/Application Support/`、Linux `~/.local/share/` 同名目录），无需手动传令牌；也可用 `CLASH_VERGE_MCP_TOKEN` 环境变量。不建议使用 `--token` 参数，令牌会留在 shell 历史里。
 
 ## 启用与配置
 
@@ -93,8 +93,9 @@ Windows 安装包已内置 clash-verge-cli，装好后位于安装目录的 `res
 - 服务器**只监听本机回环地址**，令牌为高强度随机串，请像对待密码一样对待它。
 - 如需从云端客户端访问，请**只通过文档中的 cloudflared 命名隧道方案**暴露，并建议叠加 Cloudflare WAF 的 IP 白名单；切勿修改代码把服务直接绑到公网。
 - 重新生成令牌会使所有已配置的客户端失效，并**同时吊销全部 OAuth 令牌**（设置页操作前会弹确认框）；OAuth 访问令牌 1 小时过期、刷新令牌 30 天且每次使用即轮换。
-- OAuth 授权页连续输错本地令牌 5 次会锁定 60 秒；动态客户端注册上限 32 个，超出自动淘汰最久未用的。
-- `get_runtime_yaml` / `get_profile_content` 默认对密码、UUID、订阅令牌打码，调试时可传 `include_secrets: true` 取回原文。
+- OAuth 授权页连续输错本地令牌 5 次会锁定 60 秒；动态客户端注册上限 32 个，超限时淘汰最早注册且无存活令牌的客户端并同时吊销其令牌，全部客户端都持有存活令牌时拒绝新注册。
+- `get_runtime_yaml` / `get_profile_content` 默认对密码、UUID、订阅令牌打码，调试时可传 `include_secrets: true` 取回原文。打码只是尽力遮盖，**不构成访问控制边界**（任何持令牌客户端都可传 `include_secrets`，只读模式除外）；只读模式下该参数一律拒绝。`list_profiles` 中的订阅 URL 一律打码。
+- `import_profile` 的 SSRF 防护在提交与确认执行时各做一次 DNS 校验，但内核抓取订阅时会再次自行解析域名，校验与抓取之间仍存在固有的 TOCTOU 窗口；只读模式在 DNS 校验之前就拒绝该工具。
 - 自定义规则增删写入的是全局 Merge 配置（YAML）。应用重写该文件时**注释会丢失**（YAML 库不保留注释），需要长期保存说明文字请写在规则本身或外部笔记里。
 
 ## 上游与致谢

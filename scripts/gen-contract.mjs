@@ -30,13 +30,26 @@ try {
     ],
     { cwd: ROOT, stdio: 'inherit' },
   )
+  // bindings.ts is excluded from biome.json (generated; repo-wide biome runs
+  // must never touch it), so pass the project's formatting options explicitly
+  // instead of relying on the config file.
   const formatted = execFileSync(
     process.execPath,
     [
       path.join(ROOT, 'node_modules/@biomejs/biome/bin/biome'),
       'format',
+      // bindings.ts itself is excluded in biome.json; the stdin path only
+      // picks language/config, so use a sibling path that is not excluded.
       '--stdin-file-path',
-      BINDINGS,
+      path.join(ROOT, 'src/services/contract-output.ts'),
+      '--indent-style=space',
+      '--indent-width=2',
+      '--line-width=80',
+      '--line-ending=auto',
+      '--javascript-formatter-quote-style=single',
+      '--quote-properties=as-needed',
+      '--trailing-commas=all',
+      '--semicolons=as-needed',
     ],
     { cwd: ROOT, input: fs.readFileSync(output) },
   )

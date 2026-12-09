@@ -483,7 +483,8 @@ pub async fn mcp_state() -> Result<McpStateView> {
 /// Apply enable/port changes from the settings page: persist, then restart
 /// (or stop) the server so the change takes effect without an app restart.
 pub async fn apply_mcp_config(enabled: bool, port: u16) -> Result<McpStateView> {
-    let mut config = load_or_create_config()?;
+    let old_config = load_or_create_config()?;
+    let mut config = old_config.clone();
     config.enabled = enabled;
     config.port = port;
     save_config(&config)?;
@@ -508,7 +509,33 @@ pub async fn apply_mcp_config(enabled: bool, port: u16) -> Result<McpStateView> 
                 *guard = Some((token, handle));
             }
             Err(e) => {
-                logging!(error, Type::Setup, "MCP server failed to restart on port {port}: {e:#}");
+                // Never leave the service stopped on a failed change: restore
+                // the previous config and relaunch it before surfacing the
+                // error (when it had the server enabled).
+                if let Err(se) = save_config(&old_config) {
+                    logging!(error, Type::Setup, "MCP rollback failed to restore config: {se:#}");
+                }
+                if old_config.enabled {
+                    match launch(old_config.clone()).await {
+                        Ok(handle) => {
+                            *guard = Some((old_config.token.clone(), handle));
+                            logging!(
+                                warn,
+                                Type::Setup,
+                                "MCP restart failed ({e:#}); rolled back to previous config"
+                            );
+                        }
+                        Err(re) => {
+                            logging!(
+                                error,
+                                Type::Setup,
+                                "MCP restart failed ({e:#}); rollback relaunch failed: {re:#}"
+                            );
+                        }
+                    }
+                } else {
+                    logging!(error, Type::Setup, "MCP server failed to start on port {port}: {e:#}");
+                }
                 return Err(e);
             }
         }
@@ -524,7 +551,8 @@ pub async fn apply_mcp_options(
     require_confirmation: bool,
     read_only: bool,
 ) -> Result<McpStateView> {
-    let mut config = load_or_create_config()?;
+    let old_config = load_or_create_config()?;
+    let mut config = old_config.clone();
     config.oauth_enabled = oauth_enabled;
     config.require_confirmation = require_confirmation;
     config.read_only = read_only;
@@ -534,8 +562,37 @@ pub async fn apply_mcp_options(
     let mut guard = handle_slot().lock().await;
     if let Some((_, handle)) = guard.take() {
         handle.stop().await;
-        let handle = launch(config).await?;
-        *guard = Some((token, handle));
+        match launch(config).await {
+            Ok(handle) => {
+                *guard = Some((token, handle));
+            }
+            Err(e) => {
+                // Never leave the service stopped on a failed change: restore
+                // the previous config and relaunch it before surfacing the
+                // error.
+                if let Err(se) = save_config(&old_config) {
+                    logging!(error, Type::Setup, "MCP rollback failed to restore config: {se:#}");
+                }
+                match launch(old_config.clone()).await {
+                    Ok(handle) => {
+                        *guard = Some((old_config.token.clone(), handle));
+                        logging!(
+                            warn,
+                            Type::Setup,
+                            "MCP options change failed ({e:#}); rolled back to previous config"
+                        );
+                    }
+                    Err(re) => {
+                        logging!(
+                            error,
+                            Type::Setup,
+                            "MCP options change failed ({e:#}); rollback relaunch failed: {re:#}"
+                        );
+                    }
+                }
+                return Err(e);
+            }
+        }
     }
     drop(guard);
     mcp_state().await
