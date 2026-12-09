@@ -231,22 +231,40 @@ impl OAuthServer {
         store.access_tokens.get(token).is_some_and(|rec| rec.expires_at > now())
     }
 
-    fn register_client(&self, client_name: Option<String>, redirect_uris: Vec<String>) -> String {
+    fn register_client(&self, client_name: Option<String>, redirect_uris: Vec<String>) -> Result<String, &'static str> {
         let client_id = random_id();
         if let Ok(mut store) = self.store.lock() {
             // Cap dynamic registrations: codes and tokens are pruned by expiry
             // but clients never were, so an open DCR endpoint could grow
-            // oauth.json without bound. Evict the oldest client past the cap.
+            // oauth.json without bound. Past the cap, evict the oldest client
+            // that holds NO live tokens (a registration flood must not kick
+            // clients with active sessions); when every client is in use,
+            // refuse the registration instead. Eviction revokes every code
+            // and token issued to that client.
             while store.clients.len() >= MAX_REGISTERED_CLIENTS {
+                let t = now();
                 let Some(oldest) = store
                     .clients
                     .iter()
+                    .filter(|(id, _)| {
+                        !store
+                            .access_tokens
+                            .values()
+                            .any(|r| r.client_id == **id && r.expires_at > t)
+                            && !store
+                                .refresh_records
+                                .values()
+                                .any(|r| r.client_id == **id && r.expires_at > t)
+                    })
                     .min_by_key(|(_, c)| c.issued_at)
                     .map(|(id, _)| id.clone())
                 else {
-                    break;
+                    return Err("client cap reached and all clients have active tokens");
                 };
                 store.clients.remove(&oldest);
+                store.codes.retain(|_, c| c.client_id != oldest);
+                store.access_tokens.retain(|_, r| r.client_id != oldest);
+                store.refresh_records.retain(|_, r| r.client_id != oldest);
             }
             store.clients.insert(
                 client_id.clone(),
@@ -258,7 +276,7 @@ impl OAuthServer {
             );
         }
         self.persist();
-        client_id
+        Ok(client_id)
     }
 
     fn create_code(&self, client_id: &str, redirect_uri: &str, code_challenge: &str) -> Result<String, &'static str> {
@@ -311,6 +329,15 @@ impl OAuthServer {
         if URL_SAFE_NO_PAD.encode(digest) != auth.code_challenge {
             return Err("PKCE verification failed");
         }
+        // A client evicted by the DCR cap must not mint new tokens.
+        {
+            let Ok(store) = self.store.lock() else {
+                return Err("store unavailable");
+            };
+            if !store.clients.contains_key(&auth.client_id) {
+                return Err("client registration revoked");
+            }
+        }
         Ok(self.issue_tokens(&auth.client_id, now() + REFRESH_TOKEN_TTL_SECS))
     }
 
@@ -326,6 +353,15 @@ impl OAuthServer {
         };
         if record.expires_at <= now() {
             return Err("refresh token expired");
+        }
+        // A client evicted by the DCR cap must not mint new tokens.
+        {
+            let Ok(store) = self.store.lock() else {
+                return Err("store unavailable");
+            };
+            if !store.clients.contains_key(&record.client_id) {
+                return Err("client registration revoked");
+            }
         }
         // Rotation keeps the absolute expiry of the original grant.
         Ok(self.issue_tokens(&record.client_id, record.expires_at))
@@ -521,7 +557,9 @@ pub async fn register(State(oauth): State<std::sync::Arc<OAuthServer>>, body: St
             &format!("redirect_uri must be https, or http on a loopback host: {bad}"),
         );
     }
-    let client_id = oauth.register_client(req.client_name.clone(), redirect_uris.clone());
+    let Ok(client_id) = oauth.register_client(req.client_name.clone(), redirect_uris.clone()) else {
+        return oauth_error("invalid_client_metadata", "registration refused: client cap reached");
+    };
     (
         StatusCode::CREATED,
         axum::Json(serde_json::json!({
@@ -792,10 +830,12 @@ mod tests {
     #[test]
     fn full_code_flow() {
         let oauth = OAuthServer::load(None).expect("load");
-        let client_id = oauth.register_client(
-            Some("test".into()),
-            vec!["https://chatgpt.com/connector_platform_oauth_redirect".into()],
-        );
+        let client_id = oauth
+            .register_client(
+                Some("test".into()),
+                vec!["https://chatgpt.com/connector_platform_oauth_redirect".into()],
+            )
+            .expect("register");
         let code = oauth
             .create_code(
                 &client_id,
@@ -870,7 +910,9 @@ mod tests {
         let path = dir.join("oauth.json");
         let (access, refresh) = {
             let oauth = OAuthServer::load(Some(&path)).expect("load");
-            let client_id = oauth.register_client(None, vec!["https://example.com/cb".into()]);
+            let client_id = oauth
+                .register_client(None, vec!["https://example.com/cb".into()])
+                .expect("register");
             let code = oauth
                 .create_code(
                     &client_id,
@@ -906,7 +948,9 @@ mod tests {
         let access = {
             let mut oauth = OAuthServer::load(Some(&path)).expect("load");
             oauth.set_expected_token(std::sync::Arc::from("token-a"));
-            let client_id = oauth.register_client(None, vec!["https://example.com/cb".into()]);
+            let client_id = oauth
+                .register_client(None, vec!["https://example.com/cb".into()])
+                .expect("register");
             let code = oauth
                 .create_code(
                     &client_id,
@@ -954,7 +998,9 @@ mod tests {
     #[test]
     fn wrong_verifier_rejected() {
         let oauth = OAuthServer::load(None).expect("load");
-        let client_id = oauth.register_client(None, vec!["https://example.com/cb".into()]);
+        let client_id = oauth
+            .register_client(None, vec!["https://example.com/cb".into()])
+            .expect("register");
         let code = oauth
             .create_code(
                 &client_id,

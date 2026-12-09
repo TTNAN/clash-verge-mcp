@@ -434,30 +434,68 @@ pub struct ClashVergeMcp {
     tool_router: ToolRouter<Self>,
 }
 
-/// Mask credentials in config/YAML text before handing it to an MCP client:
-/// values of sensitive keys, passwords in `scheme://user:pass@host` URLs, and
-/// token-like URL query parameters. Applied by default by the content-read
-/// tools so secrets do not flow into a (possibly cloud) client's context.
+/// Best-effort masking of credentials in config/YAML text before handing it
+/// to an MCP client. NOT an access-control boundary: any client holding the
+/// bearer token can pass include_secrets=true (except in read-only mode,
+/// where that flag is rejected outright).
 fn redact_secrets(text: &str) -> std::string::String {
-    // YAML-style sensitive keys (mihomo: password, uuid, psk, private-key, ...)
+    // Sensitive keys in block style (`key: value`) and flow style
+    // (`{name: a, password: x}`), with optional quotes around the key.
     let keys = regex_lite::Regex::new(
-        r"(?im)^(\s*[-\w]*(?:password|passwd|uuid|secret|token|private[-_]?key|psk|auth)[-\w]*\s*:\s*)\S.*$",
+        r#"(?im)(^|[{,]\s*)(\s*["']?[-\w]*(?:password|passwd|uuid|secret|token|private[-_]?key|psk|auth)[-\w]*["']?\s*:\s*)(?:"[^"\n]*"|'[^'\n]*'|[^,}\n]*)"#,
     );
     let text = match &keys {
-        Ok(re) => re.replace_all(text, "${1}\"***\"").into_owned(),
+        Ok(re) => re.replace_all(text, "${1}${2}\"***\"").into_owned(),
         Err(_) => text.to_string(),
     };
-    // Password inside userinfo of a URL: scheme://user:pass@host
-    let userinfo = regex_lite::Regex::new(r"://([^:/\s@]+):([^@/\s]+)@");
+    redact_url_text(&text)
+}
+
+/// Mask credentials inside URLs: base64 share links (vmess://, ss:// - the
+/// whole payload is credentials, so it is masked whole rather than decoded),
+/// any userinfo (`scheme://user[:pass]@`, where vless/trojan put the UUID or
+/// password), token-like query parameters and long token-looking path
+/// segments.
+fn redact_url_text(text: &str) -> std::string::String {
+    let share = regex_lite::Regex::new(r"(?i)\b(vmess|ss)://[A-Za-z0-9+/=_-]+");
+    let text = match &share {
+        Ok(re) => re.replace_all(text, "${1}://***").into_owned(),
+        Err(_) => text.to_string(),
+    };
+    let userinfo = regex_lite::Regex::new(r"://[^@/\s:]+(:[^@/\s]+)?@");
     let text = match &userinfo {
-        Ok(re) => re.replace_all(&text, "://${1}:***@").into_owned(),
+        Ok(re) => re.replace_all(&text, "://***@").into_owned(),
         Err(_) => text,
     };
-    // Token-like URL query parameters: ?token=...&key=...
     let query = regex_lite::Regex::new(r"(?i)([?&](?:token|password|passwd|secret|key)=)[^&\s]+");
-    match &query {
+    let text = match &query {
         Ok(re) => re.replace_all(&text, "${1}***").into_owned(),
         Err(_) => text,
+    };
+    let path = regex_lite::Regex::new(r"(https?://[^/\s]+/)[A-Za-z0-9_-]{16,}");
+    match &path {
+        Ok(re) => re.replace_all(&text, "${1}***").into_owned(),
+        Err(_) => text,
+    }
+}
+
+/// Redact credential-bearing `url` string fields anywhere in a JSON payload
+/// (list_profiles serializes each subscription's URL).
+fn redact_profile_urls(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k == "url" {
+                    if let Some(s) = v.as_str() {
+                        *v = serde_json::Value::String(redact_url_text(s));
+                    }
+                } else {
+                    redact_profile_urls(v);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_profile_urls),
+        _ => {}
     }
 }
 
@@ -591,6 +629,11 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
         PendingAction::ImportProfile { url, name } => {
+            // Re-check the SSRF guard at execution time: the DNS answer at
+            // confirm time is fresher than the one at request time. The core
+            // resolves again when fetching, so a residual TOCTOU window
+            // remains and is documented in the README.
+            guard_subscription_url(url).await.map_err(|e| anyhow::anyhow!(e))?;
             let verge = verge_api(state)?;
             let outcome = verge.import_profile(url, name.as_deref()).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
@@ -878,6 +921,10 @@ impl ClashVergeMcp {
     )]
     async fn switch_mode(&self, Parameters(req): Parameters<SwitchModeRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "mode": req.mode }).to_string();
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state.audit("switch_mode", &args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         let mode = req.mode.trim().to_ascii_lowercase();
         if !VALID_MODES.contains(&mode.as_str()) {
             self.state.audit("switch_mode", &args, "rejected", Some("invalid mode"));
@@ -952,6 +999,10 @@ impl ClashVergeMcp {
     #[tool(description = "Select a node inside a proxy group (the same action as clicking a node in the GUI)")]
     async fn select_node(&self, Parameters(req): Parameters<SelectNodeRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "group": req.group, "node": req.node }).to_string();
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state.audit("select_node", &args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         let group = req.group.trim();
         let node = req.node.trim();
         if group.is_empty() || node.is_empty() {
@@ -977,6 +1028,11 @@ impl ClashVergeMcp {
         Parameters(req): Parameters<ProviderRequest>,
     ) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state
+                .audit("update_proxy_provider", &args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         let name = req.name.trim();
         if name.is_empty() {
             self.state
@@ -1002,6 +1058,11 @@ impl ClashVergeMcp {
         Parameters(req): Parameters<ProviderRequest>,
     ) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state
+                .audit("healthcheck_proxy_provider", &args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         let name = req.name.trim();
         if name.is_empty() {
             self.state
@@ -1027,6 +1088,11 @@ impl ClashVergeMcp {
         Parameters(req): Parameters<ProviderRequest>,
     ) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state
+                .audit("update_rule_provider", &args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         let name = req.name.trim();
         if name.is_empty() {
             self.state
@@ -1048,6 +1114,10 @@ impl ClashVergeMcp {
 
     #[tool(description = "Update the geo IP/site databases")]
     async fn update_geo(&self) -> Result<CallToolResult, McpError> {
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state.audit("update_geo", "{}", "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         match self.state.core.update_geo().await {
             Ok(()) => {
                 self.state.audit("update_geo", "{}", "ok", None);
@@ -1113,8 +1183,18 @@ impl ClashVergeMcp {
         let Some(verge) = self.state.verge.clone() else {
             return err("app-level tools are not available in this build");
         };
-        self.read("list_profiles", "{}", async move { verge.profiles().await })
-            .await
+        // Subscription URLs often embed tokens; mask them like the YAML tools do.
+        match verge.profiles().await {
+            Ok(mut value) => {
+                redact_profile_urls(&mut value);
+                self.state.audit("list_profiles", "{}", "ok", Some("urls redacted"));
+                ok(value)
+            }
+            Err(e) => {
+                self.state.audit("list_profiles", "{}", "error", Some(&e.to_string()));
+                Err(internal("list profiles", e))
+            }
+        }
     }
 
     #[tool(
@@ -1139,6 +1219,17 @@ impl ClashVergeMcp {
             return err("app-level tools are not available in this build");
         };
         let include_secrets = req.include_secrets.unwrap_or(false);
+        // Read-only mode forbids clear-text secrets outright: redaction is not
+        // an access-control boundary, but read-only clients opted out of them.
+        if include_secrets && self.state.read_only {
+            self.state.audit(
+                "get_runtime_yaml",
+                "{}",
+                "rejected",
+                Some("include_secrets is not available in read-only mode"),
+            );
+            return err("include_secrets is not available in read-only mode");
+        }
         match verge.runtime_yaml().await {
             Ok(yaml) => {
                 self.state.audit(
@@ -1179,6 +1270,15 @@ impl ClashVergeMcp {
             return err("app-level tools are not available in this build");
         };
         let include_secrets = req.include_secrets.unwrap_or(false);
+        if include_secrets && self.state.read_only {
+            self.state.audit(
+                "get_profile_content",
+                &args,
+                "rejected",
+                Some("include_secrets is not available in read-only mode"),
+            );
+            return err("include_secrets is not available in read-only mode");
+        }
         match verge.profile_content(req.uid.trim()).await {
             Ok(yaml) => {
                 self.state.audit(
@@ -1323,6 +1423,10 @@ impl ClashVergeMcp {
     )]
     async fn delete_scene(&self, Parameters(req): Parameters<SceneNameRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state.audit("delete_scene", &args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         let Some(store) = &self.state.scenes else {
             return err("scene tools are not available in this build");
         };
@@ -1393,6 +1497,10 @@ impl ClashVergeMcp {
     )]
     async fn set_log_level(&self, Parameters(req): Parameters<SetLogLevelRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "level": req.level }).to_string();
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state.audit("set_log_level", &args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         let level = req.level.trim().to_ascii_lowercase();
         if !["silent", "error", "warning", "info", "debug"].contains(&level.as_str()) {
             self.state
@@ -1468,7 +1576,13 @@ impl ClashVergeMcp {
         &self,
         Parameters(req): Parameters<ImportProfileRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let args = json!({ "url": req.url, "name": req.name }).to_string();
+        // Never write the raw subscription URL to the audit log: it can embed
+        // the subscription token. create_profile likewise logs only metadata.
+        let args = json!({ "url": redact_url_text(req.url.trim()), "name": req.name }).to_string();
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state.audit("import_profile", &args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         let url = req.url.trim().to_string();
         if !url.starts_with("http://") && !url.starts_with("https://") {
             self.state
@@ -1865,8 +1979,61 @@ mod tests {
         assert!(!out.contains("1111-2222"));
         assert!(!out.contains("abcdef"));
         assert!(!out.contains("user:pw@"));
+        assert!(!out.contains(":pw@"));
         assert!(out.contains("https://sub.example.com/get?token=***&x=1"));
         assert!(out.contains("name: a"));
+    }
+
+    #[test]
+    fn redact_masks_flow_style_and_quoted_keys() {
+        let flow = "{name: a, password: hunter2, server: b}";
+        let out = redact_secrets(flow);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("{name: a"), "{out}");
+        assert!(out.contains("server: b}"), "{out}");
+
+        let jsonish = r#"{"uuid": "1111-2222", "name": "a"}"#;
+        let out = redact_secrets(jsonish);
+        assert!(!out.contains("1111-2222"), "{out}");
+        assert!(out.contains("a"), "{out}");
+    }
+
+    #[test]
+    fn redact_masks_share_links_and_path_tokens() {
+        // vmess:// payload is base64 credentials; mask it whole.
+        let text = "vmess://ZXhhbXBsZS1jcmVkZW50aWFsLWJsb2I= ss://YWVhOnB3@h:443#n";
+        let out = redact_secrets(text);
+        assert!(!out.contains("ZXhhbXBsZS"), "{out}");
+        assert!(!out.contains("YWVh"), "{out}");
+        assert!(out.contains("vmess://***"), "{out}");
+        assert!(out.contains("ss://***"), "{out}");
+
+        // vless/trojan put the UUID/password in the userinfo.
+        let text = "vless://1111-2222-3333-4444@h.example.com:443/path";
+        let out = redact_secrets(text);
+        assert!(!out.contains("1111-2222-3333-4444@"), "{out}");
+        assert!(out.contains("vless://***@h.example.com"), "{out}");
+
+        // Long token-looking path segments in subscription URLs.
+        let text = "https://sub.example.com/abcdef0123456789abcdef/config";
+        let out = redact_secrets(text);
+        assert!(out.contains("https://sub.example.com/***/config"), "{out}");
+    }
+
+    #[test]
+    fn redact_profile_urls_masks_url_fields() {
+        let mut value = serde_json::json!({
+            "items": [{"uid": "u1", "url": "https://sub.example.com/get?token=abcdef&x=1"}],
+            "current": null
+        });
+        redact_profile_urls(&mut value);
+        let items = value["items"].as_array().unwrap();
+        assert_eq!(
+            items[0]["url"].as_str().unwrap(),
+            "https://sub.example.com/get?token=***&x=1"
+        );
+        assert_eq!(items[0]["uid"].as_str().unwrap(), "u1");
+        assert!(value["current"].is_null());
     }
 
     #[test]
