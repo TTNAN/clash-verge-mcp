@@ -7,6 +7,7 @@
 //! - every tool call is recorded in the audit log (summaries only).
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use rmcp::{
@@ -274,7 +275,12 @@ pub struct SharedState {
 impl SharedState {
     fn audit(&self, tool: &str, args: &str, outcome: &str, detail: Option<&str>) {
         if let Some(log) = &self.audit {
-            log.record(tool, args, outcome, detail);
+            // Redact at the audit boundary: no call site (including
+            // PendingAction::describe, which embeds the raw import URL) can
+            // leak credentials into the log.
+            let args = redact_url_text(args);
+            let detail = detail.map(redact_url_text);
+            log.record(tool, &args, outcome, detail.as_deref());
         }
     }
 
@@ -441,13 +447,14 @@ pub struct ClashVergeMcp {
 fn redact_secrets(text: &str) -> std::string::String {
     // Sensitive keys in block style (`key: value`) and flow style
     // (`{name: a, password: x}`), with optional quotes around the key.
-    let keys = regex_lite::Regex::new(
-        r#"(?im)(^|[{,]\s*)(\s*["']?[-\w]*(?:password|passwd|uuid|secret|token|private[-_]?key|psk|auth)[-\w]*["']?\s*:\s*)(?:"[^"\n]*"|'[^'\n]*'|[^,}\n]*)"#,
-    );
-    let text = match &keys {
-        Ok(re) => re.replace_all(text, "${1}${2}\"***\"").into_owned(),
-        Err(_) => text.to_string(),
-    };
+    static KEYS: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let keys = KEYS.get_or_init(|| {
+        regex_lite::Regex::new(
+            r#"(?im)(^|[{,]\s*)(\s*["']?[-\w]*(?:password|passwd|uuid|secret|token|private[-_]?key|psk|auth)[-\w]*["']?\s*:\s*)(?:"[^"\n]*"|'[^'\n]*'|[^,}\n]*)"#,
+        )
+        .expect("static redaction regex must compile")
+    });
+    let text = keys.replace_all(text, "${1}${2}\"***\"").into_owned();
     redact_url_text(&text)
 }
 
@@ -455,28 +462,35 @@ fn redact_secrets(text: &str) -> std::string::String {
 /// whole payload is credentials, so it is masked whole rather than decoded),
 /// any userinfo (`scheme://user[:pass]@`, where vless/trojan put the UUID or
 /// password), token-like query parameters and long token-looking path
-/// segments.
+/// segments. Best-effort: unusual subscription link formats may still leak.
 fn redact_url_text(text: &str) -> std::string::String {
-    let share = regex_lite::Regex::new(r"(?i)\b(vmess|ss)://[A-Za-z0-9+/=_-]+");
-    let text = match &share {
-        Ok(re) => re.replace_all(text, "${1}://***").into_owned(),
-        Err(_) => text.to_string(),
-    };
-    let userinfo = regex_lite::Regex::new(r"://[^@/\s:]+(:[^@/\s]+)?@");
-    let text = match &userinfo {
-        Ok(re) => re.replace_all(&text, "://***@").into_owned(),
-        Err(_) => text,
-    };
-    let query = regex_lite::Regex::new(r"(?i)([?&](?:token|password|passwd|secret|key)=)[^&\s]+");
-    let text = match &query {
-        Ok(re) => re.replace_all(&text, "${1}***").into_owned(),
-        Err(_) => text,
-    };
-    let path = regex_lite::Regex::new(r"(https?://[^/\s]+/)[A-Za-z0-9_-]{16,}");
-    match &path {
-        Ok(re) => re.replace_all(&text, "${1}***").into_owned(),
-        Err(_) => text,
-    }
+    static SHARE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let share = SHARE.get_or_init(|| {
+        regex_lite::Regex::new(r"(?i)\b(vmess|ss)://[A-Za-z0-9+/=_-]+").expect("static redaction regex must compile")
+    });
+    let text = share.replace_all(text, "${1}://***").into_owned();
+
+    static USERINFO: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let userinfo = USERINFO.get_or_init(|| {
+        regex_lite::Regex::new(r"://[^@/\s:]+(:[^@/\s]+)?@").expect("static redaction regex must compile")
+    });
+    let text = userinfo.replace_all(&text, "://***@").into_owned();
+
+    static QUERY: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let query = QUERY.get_or_init(|| {
+        regex_lite::Regex::new(r"(?i)([?&](?:token|password|passwd|secret|key|auth|code|id|sig)=)[^&\s]+")
+            .expect("static redaction regex must compile")
+    });
+    let text = query.replace_all(&text, "${1}***").into_owned();
+
+    // Any http(s) path segment of 8+ chars is treated as a potential token:
+    // subscription URLs routinely carry the token in the path, at any depth.
+    static PATH: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        regex_lite::Regex::new(r"(https?://[^\s?#/]*(?:/[A-Za-z0-9_-]{1,7})*)/[A-Za-z0-9_-]{8,}")
+            .expect("static redaction regex must compile")
+    });
+    path.replace_all(&text, "${1}/***").into_owned()
 }
 
 /// Redact credential-bearing `url` string fields anywhere in a JSON payload
@@ -824,6 +838,15 @@ impl ClashVergeMcp {
 
     /// Shared destructive-op flow: audit the request, execute immediately
     /// only when confirmation is disabled, otherwise register a token.
+    /// Shared read-only gate for write tools. Returns the audited rejection
+    /// to return, or None when writes are allowed.
+    fn read_only_rejection(&self, tool: &str, args: &str) -> Option<Result<CallToolResult, McpError>> {
+        self.state.ensure_writable().err().map(|reason| {
+            self.state.audit(tool, args, "rejected", Some(reason));
+            err(reason.to_string())
+        })
+    }
+
     async fn gated(&self, tool: &str, args: &str, action: PendingAction) -> Result<CallToolResult, McpError> {
         self.state.audit(tool, args, "requested", None);
         if let Err(reason) = self.state.ensure_writable() {
@@ -921,9 +944,8 @@ impl ClashVergeMcp {
     )]
     async fn switch_mode(&self, Parameters(req): Parameters<SwitchModeRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "mode": req.mode }).to_string();
-        if let Err(reason) = self.state.ensure_writable() {
-            self.state.audit("switch_mode", &args, "rejected", Some(reason));
-            return err(reason.to_string());
+        if let Some(rejection) = self.read_only_rejection("switch_mode", &args) {
+            return rejection;
         }
         let mode = req.mode.trim().to_ascii_lowercase();
         if !VALID_MODES.contains(&mode.as_str()) {
@@ -979,6 +1001,11 @@ impl ClashVergeMcp {
         Parameters(req): Parameters<DelayGroupRequest>,
     ) -> Result<CallToolResult, McpError> {
         let args = json!({ "group": req.group }).to_string();
+        // Read-only mode also blocks delay tests: they make the core fetch an
+        // arbitrary URL through every node in the group.
+        if let Some(rejection) = self.read_only_rejection("test_group_delay", &args) {
+            return rejection;
+        }
         if req.group.trim().is_empty() {
             self.state
                 .audit("test_group_delay", &args, "rejected", Some("empty group"));
@@ -999,9 +1026,8 @@ impl ClashVergeMcp {
     #[tool(description = "Select a node inside a proxy group (the same action as clicking a node in the GUI)")]
     async fn select_node(&self, Parameters(req): Parameters<SelectNodeRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "group": req.group, "node": req.node }).to_string();
-        if let Err(reason) = self.state.ensure_writable() {
-            self.state.audit("select_node", &args, "rejected", Some(reason));
-            return err(reason.to_string());
+        if let Some(rejection) = self.read_only_rejection("select_node", &args) {
+            return rejection;
         }
         let group = req.group.trim();
         let node = req.node.trim();
@@ -1028,10 +1054,8 @@ impl ClashVergeMcp {
         Parameters(req): Parameters<ProviderRequest>,
     ) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
-        if let Err(reason) = self.state.ensure_writable() {
-            self.state
-                .audit("update_proxy_provider", &args, "rejected", Some(reason));
-            return err(reason.to_string());
+        if let Some(rejection) = self.read_only_rejection("update_proxy_provider", &args) {
+            return rejection;
         }
         let name = req.name.trim();
         if name.is_empty() {
@@ -1058,10 +1082,8 @@ impl ClashVergeMcp {
         Parameters(req): Parameters<ProviderRequest>,
     ) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
-        if let Err(reason) = self.state.ensure_writable() {
-            self.state
-                .audit("healthcheck_proxy_provider", &args, "rejected", Some(reason));
-            return err(reason.to_string());
+        if let Some(rejection) = self.read_only_rejection("healthcheck_proxy_provider", &args) {
+            return rejection;
         }
         let name = req.name.trim();
         if name.is_empty() {
@@ -1088,10 +1110,8 @@ impl ClashVergeMcp {
         Parameters(req): Parameters<ProviderRequest>,
     ) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
-        if let Err(reason) = self.state.ensure_writable() {
-            self.state
-                .audit("update_rule_provider", &args, "rejected", Some(reason));
-            return err(reason.to_string());
+        if let Some(rejection) = self.read_only_rejection("update_rule_provider", &args) {
+            return rejection;
         }
         let name = req.name.trim();
         if name.is_empty() {
@@ -1114,9 +1134,8 @@ impl ClashVergeMcp {
 
     #[tool(description = "Update the geo IP/site databases")]
     async fn update_geo(&self) -> Result<CallToolResult, McpError> {
-        if let Err(reason) = self.state.ensure_writable() {
-            self.state.audit("update_geo", "{}", "rejected", Some(reason));
-            return err(reason.to_string());
+        if let Some(rejection) = self.read_only_rejection("update_geo", "{}") {
+            return rejection;
         }
         match self.state.core.update_geo().await {
             Ok(()) => {
@@ -1323,9 +1342,8 @@ impl ClashVergeMcp {
     )]
     async fn save_scene(&self, Parameters(req): Parameters<SaveSceneRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name, "description": req.description }).to_string();
-        if let Err(reason) = self.state.ensure_writable() {
-            self.state.audit("save_scene", &args, "rejected", Some(reason));
-            return err(reason.to_string());
+        if let Some(rejection) = self.read_only_rejection("save_scene", &args) {
+            return rejection;
         }
         let Some(store) = &self.state.scenes else {
             return err("scene tools are not available in this build");
@@ -1423,9 +1441,8 @@ impl ClashVergeMcp {
     )]
     async fn delete_scene(&self, Parameters(req): Parameters<SceneNameRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
-        if let Err(reason) = self.state.ensure_writable() {
-            self.state.audit("delete_scene", &args, "rejected", Some(reason));
-            return err(reason.to_string());
+        if let Some(rejection) = self.read_only_rejection("delete_scene", &args) {
+            return rejection;
         }
         let Some(store) = &self.state.scenes else {
             return err("scene tools are not available in this build");
@@ -1453,6 +1470,9 @@ impl ClashVergeMcp {
     )]
     async fn apply_scene(&self, Parameters(req): Parameters<SceneNameRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
+        if let Some(rejection) = self.read_only_rejection("apply_scene", &args) {
+            return rejection;
+        }
         if req.name.trim().is_empty() {
             self.state.audit("apply_scene", &args, "rejected", Some("empty name"));
             return err("scene name must not be empty");
@@ -1497,9 +1517,8 @@ impl ClashVergeMcp {
     )]
     async fn set_log_level(&self, Parameters(req): Parameters<SetLogLevelRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "level": req.level }).to_string();
-        if let Err(reason) = self.state.ensure_writable() {
-            self.state.audit("set_log_level", &args, "rejected", Some(reason));
-            return err(reason.to_string());
+        if let Some(rejection) = self.read_only_rejection("set_log_level", &args) {
+            return rejection;
         }
         let level = req.level.trim().to_ascii_lowercase();
         if !["silent", "error", "warning", "info", "debug"].contains(&level.as_str()) {
@@ -1579,9 +1598,8 @@ impl ClashVergeMcp {
         // Never write the raw subscription URL to the audit log: it can embed
         // the subscription token. create_profile likewise logs only metadata.
         let args = json!({ "url": redact_url_text(req.url.trim()), "name": req.name }).to_string();
-        if let Err(reason) = self.state.ensure_writable() {
-            self.state.audit("import_profile", &args, "rejected", Some(reason));
-            return err(reason.to_string());
+        if let Some(rejection) = self.read_only_rejection("import_profile", &args) {
+            return rejection;
         }
         let url = req.url.trim().to_string();
         if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -2018,6 +2036,14 @@ mod tests {
         let text = "https://sub.example.com/abcdef0123456789abcdef/config";
         let out = redact_secrets(text);
         assert!(out.contains("https://sub.example.com/***/config"), "{out}");
+
+        // Token-like path segments at any depth, and broader query keys.
+        let text = "https://h.example.com/a/b/cdefgh89/x?auth=zzz&id=q1";
+        let out = redact_secrets(text);
+        assert!(out.contains("https://h.example.com/a/b/***/x"), "{out}");
+        assert!(out.contains("?auth=***&id=***"), "{out}");
+        // Short human-readable segments survive.
+        assert!(out.contains("/a/b/"), "{out}");
     }
 
     #[test]

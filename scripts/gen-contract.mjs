@@ -4,6 +4,33 @@ import os from 'node:os'
 import path from 'node:path'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
+
+/// Read the formatting options relevant to bindings.ts from biome.json and
+/// turn them into biome CLI flags (the file is excluded from the config's
+/// includes, so the flags must be passed explicitly).
+function contractFormatFlags() {
+  const raw = fs.readFileSync(path.join(ROOT, 'biome.json'), 'utf8')
+  // biome.json may contain full-line comments; strip them before parsing.
+  const config = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''))
+  const fmt = config.formatter ?? {}
+  const js = config.javascript?.formatter ?? {}
+  // Config values are camelCase (asNeeded), CLI flags want kebab (as-needed).
+  const kebab = (v) => String(v).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)
+  const flags = []
+  if (fmt.indentStyle) flags.push(`--indent-style=${kebab(fmt.indentStyle)}`)
+  if (fmt.indentWidth) flags.push(`--indent-width=${fmt.indentWidth}`)
+  if (fmt.lineWidth) flags.push(`--line-width=${fmt.lineWidth}`)
+  if (fmt.lineEnding) flags.push(`--line-ending=${kebab(fmt.lineEnding)}`)
+  if (js.quoteStyle)
+    flags.push(`--javascript-formatter-quote-style=${kebab(js.quoteStyle)}`)
+  if (js.quoteProperties)
+    flags.push(`--quote-properties=${kebab(js.quoteProperties)}`)
+  if (js.trailingCommas)
+    flags.push(`--trailing-commas=${kebab(js.trailingCommas)}`)
+  if (js.semicolons) flags.push(`--semicolons=${kebab(js.semicolons)}`)
+  return flags
+}
+
 const BINDINGS = path.join(ROOT, 'src/services/bindings.ts')
 const args = process.argv.slice(2)
 if (args.length > 1 || (args.length === 1 && args[0] !== '--check')) {
@@ -31,8 +58,8 @@ try {
     { cwd: ROOT, stdio: 'inherit' },
   )
   // bindings.ts is excluded from biome.json (generated; repo-wide biome runs
-  // must never touch it), so pass the project's formatting options explicitly
-  // instead of relying on the config file.
+  // must never touch it), so the project's formatting options are read from
+  // biome.json and passed explicitly - the two cannot drift apart.
   const formatted = execFileSync(
     process.execPath,
     [
@@ -42,14 +69,7 @@ try {
       // picks language/config, so use a sibling path that is not excluded.
       '--stdin-file-path',
       path.join(ROOT, 'src/services/contract-output.ts'),
-      '--indent-style=space',
-      '--indent-width=2',
-      '--line-width=80',
-      '--line-ending=auto',
-      '--javascript-formatter-quote-style=single',
-      '--quote-properties=as-needed',
-      '--trailing-commas=all',
-      '--semicolons=as-needed',
+      ...contractFormatFlags(),
     ],
     { cwd: ROOT, input: fs.readFileSync(output) },
   )

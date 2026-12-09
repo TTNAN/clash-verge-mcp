@@ -828,6 +828,94 @@ mod tests {
     }
 
     #[test]
+    fn dcr_eviction_revokes_codes_and_tokens() {
+        let oauth = OAuthServer::load(None).expect("load");
+        let first = oauth
+            .register_client(None, vec!["https://example.com/cb".into()])
+            .expect("register first");
+        let code = oauth
+            .create_code(&first, "https://example.com/cb", "challenge")
+            .expect("code");
+        // An expired refresh record keeps the client idle under the eviction
+        // policy, but the record must still be removed on eviction. Backdate
+        // the registration so it is unambiguously the oldest client (issued_at
+        // has second granularity and the flood below lands in the same second).
+        {
+            let mut store = oauth.store.lock().expect("lock");
+            store.refresh_records.insert(
+                "stale-refresh".to_string(),
+                RefreshRecord {
+                    client_id: first.clone(),
+                    expires_at: now() - 1,
+                },
+            );
+            store.clients.get_mut(&first).expect("first client").issued_at = now() - 100;
+        }
+        // Flood registrations past the cap: the first client is the oldest
+        // idle one and gets evicted.
+        for _ in 0..MAX_REGISTERED_CLIENTS {
+            oauth
+                .register_client(None, vec!["https://example.com/cb".into()])
+                .expect("register flood");
+        }
+        {
+            let store = oauth.store.lock().expect("lock");
+            let evicted = !store.clients.contains_key(&first);
+            drop(store);
+            assert!(evicted, "first client not evicted");
+        }
+        // Its outstanding code and refresh record are revoked with it.
+        let err = oauth
+            .exchange_code(&code, "whatever", "https://example.com/cb")
+            .expect_err("evicted client's code must fail");
+        assert_eq!(err, "invalid or expired code");
+        let err = oauth
+            .refresh("stale-refresh")
+            .expect_err("evicted client's refresh must fail");
+        assert_eq!(err, "invalid refresh token");
+    }
+
+    #[test]
+    fn dcr_eviction_spares_active_clients_and_refuses_when_all_active() {
+        let oauth = OAuthServer::load(None).expect("load");
+        let first = oauth
+            .register_client(None, vec!["https://example.com/cb".into()])
+            .expect("register first");
+        // A live refresh token makes the client active.
+        let tokens = oauth.issue_tokens(&first, now() + REFRESH_TOKEN_TTL_SECS);
+        let refresh = tokens["refresh_token"].as_str().expect("refresh").to_string();
+        // Fill the remaining capacity with idle clients.
+        for _ in 0..MAX_REGISTERED_CLIENTS - 1 {
+            oauth
+                .register_client(None, vec!["https://example.com/cb".into()])
+                .expect("register idle");
+        }
+        // One more: evicts an idle client, not the active first one.
+        oauth
+            .register_client(None, vec!["https://example.com/cb".into()])
+            .expect("register overflow");
+        {
+            let store = oauth.store.lock().expect("lock");
+            let present = store.clients.contains_key(&first);
+            drop(store);
+            assert!(present, "active client evicted");
+        }
+        oauth.refresh(&refresh).expect("active client refresh survives");
+        // When every client holds active tokens, registration is refused.
+        let clients: Vec<String> = {
+            let store = oauth.store.lock().expect("lock");
+            store.clients.keys().cloned().collect()
+        };
+        for c in &clients {
+            oauth.issue_tokens(c, now() + REFRESH_TOKEN_TTL_SECS);
+        }
+        let err = oauth
+            .register_client(None, vec!["https://example.com/cb".into()])
+            .expect_err("registration must be refused when all clients are active");
+        assert_eq!(err, "client cap reached and all clients have active tokens");
+    }
+
+    #[test]
     fn full_code_flow() {
         let oauth = OAuthServer::load(None).expect("load");
         let client_id = oauth
