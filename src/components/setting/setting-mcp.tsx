@@ -35,7 +35,9 @@ const SettingMcp = ({ onError }: Props) => {
   const [state, setState] = useState<McpStateView | null>(null)
   // entryKey is assigned at fetch time: identical calls (same second, tool,
   // args) would otherwise collide on the React key.
-  const [audit, setAudit] = useState<(McpAuditEntryView & { entryKey: string })[]>([])
+  const [audit, setAudit] = useState<
+    (McpAuditEntryView & { entryKey: string })[]
+  >([])
   const [tokenVisible, setTokenVisible] = useState(false)
   const [confirmRegenerate, setConfirmRegenerate] = useState(false)
   const [portText, setPortText] = useState('')
