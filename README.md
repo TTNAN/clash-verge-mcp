@@ -34,14 +34,17 @@
 
 ## 下载安装
 
-本 Fork 以滚动预发布（autobuild）形式发布，未签名（首次运行 Windows 会提示"未知发布者"，属正常现象）：
+本 Fork 以滚动预发布（autobuild）形式发布，未签名（首次运行 Windows 会提示"未知发布者"，属正常现象）。全部安装包与命令行工具均在 [AutoBuild Release](https://github.com/TTNAN/clash-verge-rev/releases/tag/autobuild) 页面滚动更新，文件名中的日期与 commit 随构建变化：
 
-| 版本 | 说明 | 下载 |
-| :--- | :--- | :--- |
-| Windows x64 标准版 | 系统已装 WebView2 运行时 | [x64-setup.exe](https://github.com/TTNAN/clash-verge-rev/releases/download/autobuild/Clash.Verge_2.6.0%2Bautobuild.1208.06da623_x64-setup.exe) |
-| Windows x64 内置 WebView2 版 | 免装运行时，体积较大 | [x64_fixed_webview2-setup.exe](https://github.com/TTNAN/clash-verge-rev/releases/download/autobuild/Clash.Verge_2.6.0%2Bautobuild.1208.06da623_x64_fixed_webview2-setup.exe) |
+| 文件 | 说明 |
+| :--- | :--- |
+| `Clash.Verge_*_x64-setup.exe` | Windows x64 标准版，系统已装 WebView2 运行时 |
+| `Clash.Verge_*_x64_fixed_webview2-setup.exe` | Windows x64 内置 WebView2 版，免装运行时，体积较大 |
+| `Clash.Verge_*_arm64-setup.exe` / `*_arm64_fixed_webview2-setup.exe` | Windows ARM64，同样分标准/内置 WebView2 两版 |
+| `Clash.Verge_*.deb` / `Clash.Verge-*.rpm` | Linux（amd64 / arm64 / armhf） |
+| `clash-verge-cli-<目标平台>[.exe]` | 独立命令行工具 clash-verge-cli |
 
-其他平台（Linux / macOS）及历史版本见 [AutoBuild Release](https://github.com/TTNAN/clash-verge-rev/releases/tag/autobuild)。
+Windows 安装包已内置 clash-verge-cli，装好后位于安装目录的 `resources\clash-verge-cli.exe`（未加入 PATH，可直接在该目录运行，或自行把该目录加入 PATH）。Linux / macOS 用户可从 Release 页单独下载 CLI。
 
 ## 启用与配置
 
