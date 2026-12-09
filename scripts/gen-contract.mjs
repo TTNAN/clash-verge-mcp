@@ -21,9 +21,12 @@ function contractFormatFlags() {
   if (fmt.indentWidth) flags.push(`--indent-width=${fmt.indentWidth}`)
   if (fmt.lineWidth) flags.push(`--line-width=${fmt.lineWidth}`)
   if (fmt.lineEnding) flags.push(`--line-ending=${kebab(fmt.lineEnding)}`)
-  if (js.quoteStyle) flags.push(`--javascript-formatter-quote-style=${kebab(js.quoteStyle)}`)
-  if (js.quoteProperties) flags.push(`--quote-properties=${kebab(js.quoteProperties)}`)
-  if (js.trailingCommas) flags.push(`--trailing-commas=${kebab(js.trailingCommas)}`)
+  if (js.quoteStyle)
+    flags.push(`--javascript-formatter-quote-style=${kebab(js.quoteStyle)}`)
+  if (js.quoteProperties)
+    flags.push(`--quote-properties=${kebab(js.quoteProperties)}`)
+  if (js.trailingCommas)
+    flags.push(`--trailing-commas=${kebab(js.trailingCommas)}`)
   if (js.semicolons) flags.push(`--semicolons=${kebab(js.semicolons)}`)
   return flags
 }
