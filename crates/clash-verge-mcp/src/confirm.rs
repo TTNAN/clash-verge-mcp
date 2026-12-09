@@ -96,7 +96,7 @@ impl ConfirmationStore {
         };
         self.pending
             .lock()
-            .expect("confirmations lock")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(token.clone(), entry);
         token
     }
@@ -107,7 +107,7 @@ impl ConfirmationStore {
         self.sweep();
         self.pending
             .lock()
-            .expect("confirmations lock")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(token)
             .map(|e| e.action)
     }
@@ -117,13 +117,13 @@ impl ConfirmationStore {
         let now = Instant::now();
         self.pending
             .lock()
-            .expect("confirmations lock")
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|_, e| e.expires_at > now);
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.pending.lock().expect("confirmations lock").len()
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 

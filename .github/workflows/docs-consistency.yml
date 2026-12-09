@@ -17,7 +17,6 @@ on:
       - .github/agents/agentic-workflows.md
       - .github/skills/agentic-workflows/SKILL.md
       - .github/PULL_REQUEST_TEMPLATE.md
-      - .github/workflows/pr-ai-slop-review.md
       - .github/workflows/pr-verify-fix.md
       - .github/workflows/shared/pr-review-context.md
       - .github/workflows/docs-consistency.yml
@@ -36,7 +35,6 @@ on:
       - .github/agents/agentic-workflows.md
       - .github/skills/agentic-workflows/SKILL.md
       - .github/PULL_REQUEST_TEMPLATE.md
-      - .github/workflows/pr-ai-slop-review.md
       - .github/workflows/pr-verify-fix.md
       - .github/workflows/shared/pr-review-context.md
       - .github/workflows/docs-consistency.yml
@@ -58,12 +56,9 @@ jobs:
           check CONTRIBUTING.md 'ai-slop:high'
           check AGENTS.md 'Issue first'
           check AGENTS.md 'Author accountability'
-          check AGENTS.md 'pr-ai-slop-review'
           check AGENTS.md '(.github/AGENTS.md)'
           check .github/AGENTS.md '## AI Disclosure'
           check CONTRIBUTING.md 'Assisted by:'
-          check .github/workflows/pr-ai-slop-review.md '(../../CONTRIBUTING.md)'
-          check .github/workflows/pr-ai-slop-review.md '(../../AGENTS.md)'
           check AGENTS.md 'gh aw compile'
           check CONTRIBUTING.md 'gh aw compile'
           check AGENTS.md 'Tests are justified'
@@ -73,7 +68,6 @@ jobs:
           check AGENTS.md 'REVIEW.md#ai-context-sharing'
           check REVIEW.md '## AI Context Sharing'
           check CONTRIBUTING.md '(REVIEW.md)'
-          check .github/workflows/pr-ai-slop-review.md 'Linkage Laundering'
           check .github/PULL_REQUEST_TEMPLATE.md '## Problem'
           check .github/PULL_REQUEST_TEMPLATE.md '## Approach'
           check .github/PULL_REQUEST_TEMPLATE.md '## Scope'
@@ -88,7 +82,7 @@ jobs:
           sources = [
               "AGENTS.md", "CONTRIBUTING.md", "REVIEW.md", "CLAUDE.md", "GEMINI.md",
               "src/AGENTS.md", "src-tauri/AGENTS.md", ".github/AGENTS.md", ".github/ISSUE_GUIDELINES.md",
-              ".github/PULL_REQUEST_TEMPLATE.md", ".github/workflows/pr-ai-slop-review.md",
+              ".github/PULL_REQUEST_TEMPLATE.md",
               ".github/workflows/pr-verify-fix.md",
               ".github/agents/agentic-workflows.md", ".github/skills/agentic-workflows/SKILL.md",
           ]

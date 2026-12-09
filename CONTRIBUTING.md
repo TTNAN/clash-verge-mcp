@@ -8,7 +8,7 @@ We welcome translations and improvements to existing locales. For details on con
 
 ## Contribution Expectations
 
-We welcome AI-assisted contributions — AI assistance itself is not a problem. What we require is **ownership**: every pull request must show that the stated problem is understood and that the change deliberately solves it. Incoming pull requests from contributors without write access are screened by an automated review ([`pr-ai-slop-review`](.github/workflows/pr-ai-slop-review.md)) that evaluates this ownership evidence and may label high-risk submissions `ai-slop:med` or `ai-slop:high`. The policy is maintained in that file and compiled into `pr-ai-slop-review.lock.yml` (`gh aw compile`); never edit the lock file by hand. If you want to adjust the review policy, the easiest path is directing an AI coding agent to make the change — the workflow is documented in [AGENTS.md](AGENTS.md).
+We welcome AI-assisted contributions — AI assistance itself is not a problem. What we require is **ownership**: every pull request must show that the stated problem is understood and that the change deliberately solves it. Pull requests showing ownership problems may be labeled `ai-slop:med` or `ai-slop:high`, which blocks merge until the concerns are resolved. The remaining agentic workflow ([`pr-verify-fix`](.github/workflows/pr-verify-fix.md)) is compiled with `gh aw compile`; never edit lock files by hand. If you want to adjust the review policy, the easiest path is directing an AI coding agent to make the change — the workflow is documented in [AGENTS.md](AGENTS.md).
 
 To make sure your contribution is assessed fairly:
 

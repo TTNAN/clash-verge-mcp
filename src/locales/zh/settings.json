@@ -156,7 +156,13 @@
     "mcp": {
       "title": "MCP 服务器",
       "toggles": {
-        "enable": "启用 MCP 服务器"
+        "enable": "启用 MCP 服务器",
+        "oauth": "OAuth 登录",
+        "oauthHint": "供 ChatGPT 连接器等云端客户端使用；授权时需输入本地令牌",
+        "confirmation": "写操作需确认",
+        "confirmationHint": "破坏性和写入类工具会返回一次性令牌，需确认后才执行",
+        "readOnly": "只读模式",
+        "readOnlyHint": "仅允许查询工具，所有写入一律拒绝。用于不可信客户端"
       },
       "fields": {
         "port": "监听端口",

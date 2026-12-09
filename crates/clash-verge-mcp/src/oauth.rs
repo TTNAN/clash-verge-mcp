@@ -32,6 +32,8 @@ const REFRESH_TOKEN_TTL_SECS: u64 = 30 * 24 * 3600;
 const CODE_TTL_SECS: u64 = 600;
 /// CSRF tokens for the consent form are single-use and expire quickly.
 const CSRF_TTL_SECS: u64 = 600;
+/// Upper bound on dynamically registered clients; the oldest is evicted past it.
+const MAX_REGISTERED_CLIENTS: usize = 32;
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -93,7 +95,14 @@ pub struct OAuthServer {
     csrf: Mutex<HashMap<String, u64>>,
     /// The local static bearer token; approving consent requires re-entering it.
     expected_token: Option<std::sync::Arc<str>>,
+    /// Wrong consent-token attempts: (consecutive failures, locked-until epoch secs).
+    token_failures: Mutex<(u32, u64)>,
 }
+
+/// Consecutive wrong consent tokens that trigger a lockout.
+const MAX_TOKEN_FAILURES: u32 = 5;
+/// How long the consent form stays locked after MAX_TOKEN_FAILURES misses.
+const TOKEN_LOCKOUT_SECS: u64 = 60;
 
 impl OAuthServer {
     /// Load state from `path` (missing file starts empty).
@@ -110,6 +119,7 @@ impl OAuthServer {
             path: path.map(Path::to_path_buf),
             csrf: Mutex::new(HashMap::new()),
             expected_token: None,
+            token_failures: Mutex::new((0, 0)),
         };
         server.prune_expired();
         server.persist();
@@ -170,6 +180,37 @@ impl OAuthServer {
     }
 
     /// True when the consent form's token field matches the static token.
+    /// True while the consent form is locked out after repeated wrong tokens.
+    fn token_locked(&self) -> bool {
+        let guard = self
+            .token_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.1 > now()
+    }
+
+    /// Record one wrong consent token; locks the form for TOKEN_LOCKOUT_SECS
+    /// after MAX_TOKEN_FAILURES consecutive misses.
+    fn record_token_failure(&self) {
+        let mut guard = self
+            .token_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.0 += 1;
+        if guard.0 >= MAX_TOKEN_FAILURES {
+            guard.0 = 0;
+            guard.1 = now() + TOKEN_LOCKOUT_SECS;
+        }
+    }
+
+    fn clear_token_failures(&self) {
+        let mut guard = self
+            .token_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = (0, 0);
+    }
+
     fn consent_token_ok(&self, given: &str) -> bool {
         match &self.expected_token {
             Some(expected) => crate::auth::constant_time_eq(given.as_bytes(), expected.as_bytes()),
@@ -202,6 +243,20 @@ impl OAuthServer {
     fn register_client(&self, client_name: Option<String>, redirect_uris: Vec<String>) -> String {
         let client_id = random_id();
         if let Ok(mut store) = self.store.lock() {
+            // Cap dynamic registrations: codes and tokens are pruned by expiry
+            // but clients never were, so an open DCR endpoint could grow
+            // oauth.json without bound. Evict the oldest client past the cap.
+            while store.clients.len() >= MAX_REGISTERED_CLIENTS {
+                let Some(oldest) = store
+                    .clients
+                    .iter()
+                    .min_by_key(|(_, c)| c.issued_at)
+                    .map(|(id, _)| id.clone())
+                else {
+                    break;
+                };
+                store.clients.remove(&oldest);
+            }
             store.clients.insert(
                 client_id.clone(),
                 RegisteredClient {
@@ -321,19 +376,37 @@ impl OAuthServer {
 
 /// Derive the externally visible issuer URL from request headers.
 pub(crate) fn issuer_from(req: &Request<Body>) -> String {
-    let host = req
+    let raw_host = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("127.0.0.1:39127");
-    let forwarded = req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok());
+    // The Host header is attacker-controlled on a direct request. Reject
+    // anything that is not a plain host[:port] so a crafted header cannot
+    // smuggle userinfo, paths or whitespace into the issuer we advertise.
+    let host = if raw_host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    {
+        raw_host
+    } else {
+        "127.0.0.1:39127"
+    };
+    // Honor X-Forwarded-Proto (reverse-tunnel setups need it) but only its
+    // two legal values; anything else falls back to the loopback heuristic.
+    let forwarded = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|p| *p == "http" || *p == "https");
     let scheme = match forwarded {
-        Some(p) => p.to_string(),
+        Some(p) => p,
         None => {
             if host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]") {
-                "http".to_string()
+                "http"
             } else {
-                "https".to_string()
+                "https"
             }
         }
     };
@@ -502,7 +575,7 @@ fn consent_page(q: &AuthorizeQuery, client_name: &str, csrf: &str) -> String {
 button{{font-size:1rem;padding:.6rem 1.4rem;margin-right:.8rem;border-radius:6px;border:1px solid #888;cursor:pointer}}
 .ok{{background:#2563eb;color:#fff;border-color:#2563eb}}</style></head><body>
 <h2>Authorize MCP access</h2>
-<p><b>{}</b> wants to control this Clash Verge instance through its MCP server (34 tools: proxies, profiles, core control).</p>
+<p><b>{}</b> wants to control this Clash Verge instance through its MCP server (44 tools: proxies, profiles, core control).</p>
 <p>Callback: <code>{}</code></p>
 <form method="post" action="/oauth/authorize">
 {}{}{}{}{}{}{}
@@ -630,8 +703,17 @@ pub async fn authorize_post(
         return redirect_with(redirect_uri, &[("error", "access_denied")], form.state.as_deref());
     }
     match form.token.as_deref() {
-        Some(token) if oauth.consent_token_ok(token) => {}
-        _ => return oauth_error("access_denied", "incorrect local MCP token"),
+        _ if oauth.token_locked() => {
+            return oauth_error(
+                "access_denied",
+                "too many incorrect token attempts; the consent form is locked temporarily",
+            );
+        }
+        Some(token) if oauth.consent_token_ok(token) => oauth.clear_token_failures(),
+        _ => {
+            oauth.record_token_failure();
+            return oauth_error("access_denied", "incorrect local MCP token");
+        }
     }
     let Some(challenge) = &form.code_challenge else {
         return oauth_error("invalid_request", "missing code_challenge");

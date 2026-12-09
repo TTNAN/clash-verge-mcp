@@ -15,6 +15,19 @@ pub async fn set_mcp_config(enabled: bool, port: u16) -> CmdResult<crate::feat::
     crate::feat::mcp::apply_mcp_config(enabled, port).await.stringify_err()
 }
 
+/// Apply the oauth/confirmation/read-only switches; restarts the server when running.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_mcp_options(
+    oauth_enabled: bool,
+    require_confirmation: bool,
+    read_only: bool,
+) -> CmdResult<crate::feat::mcp::McpStateView> {
+    crate::feat::mcp::apply_mcp_options(oauth_enabled, require_confirmation, read_only)
+        .await
+        .stringify_err()
+}
+
 /// Generate a fresh bearer token and restart the server if running.
 #[tauri::command]
 #[specta::specta]

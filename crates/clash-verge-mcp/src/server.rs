@@ -11,7 +11,12 @@ use std::sync::Arc;
 use anyhow::Result;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    model::{
+        CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+        Implementation, ListPromptsResult, ListResourcesResult, PaginatedRequestParams, Prompt,
+        PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig,
+    },
     schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler,
 };
 use serde_json::json;
@@ -54,25 +59,197 @@ const VALID_RULE_TYPES: [&str; 30] = [
     "MATCH",
 ];
 
+/// Rule types whose value is a regular expression compiled by the core.
+const REGEX_RULE_TYPES: [&str; 3] = ["DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX"];
+
 /// Shape-check one rule line: TYPE,value[,policy][,no-resolve]. MATCH needs no value.
-fn validate_rule(rule: &str) -> Result<(), &'static str> {
+fn validate_rule(rule: &str) -> Result<(), String> {
     let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
     let Some(kind) = parts.first() else {
-        return Err("rule must not be empty");
+        return Err("rule must not be empty".to_string());
     };
     if kind.is_empty() {
-        return Err("rule must not be empty");
+        return Err("rule must not be empty".to_string());
     }
-    if !VALID_RULE_TYPES.contains(&kind.to_ascii_uppercase().as_str()) {
-        return Err("unknown rule type (expected e.g. DOMAIN, DOMAIN-SUFFIX, GEOIP, MATCH)");
+    let upper = kind.to_ascii_uppercase();
+    if !VALID_RULE_TYPES.contains(&upper.as_str()) {
+        return Err("unknown rule type (expected e.g. DOMAIN, DOMAIN-SUFFIX, GEOIP, MATCH)".to_string());
     }
     if kind.eq_ignore_ascii_case("MATCH") {
         return Ok(());
     }
+    if ["AND", "OR", "NOT"].contains(&upper.as_str()) {
+        // Composite rules nest conditions in parentheses: the part after the
+        // first comma must be one balanced parenthesized condition list. Deep
+        // structure is validated by the core when the profile is applied.
+        let after_kind = rule.split_once(',').map_or("", |(_, rest)| rest.trim_start());
+        if !after_kind.starts_with('(') {
+            return Err(format!("{upper} needs a parenthesized condition list, e.g. {upper},((DOMAIN,a.com),(DOMAIN-SUFFIX,b.com)),DIRECT"));
+        }
+        let mut depth = 0usize;
+        let mut closed_at = None;
+        for (i, ch) in after_kind.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        closed_at = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match closed_at {
+            Some(i) if after_kind[i + 1..].trim_start().starts_with(',') || after_kind[i + 1..].trim().is_empty() => {}
+            _ => {
+                return Err(format!("{upper} has an unbalanced condition list, e.g. {upper},((DOMAIN,a.com),(DOMAIN-SUFFIX,b.com)),DIRECT"));
+            }
+        }
+        return Ok(());
+    }
     if parts.len() < 2 || parts[1].is_empty() {
-        return Err("rule needs a value after the type, e.g. DOMAIN-SUFFIX,example.com,DIRECT");
+        return Err("rule needs a value after the type, e.g. DOMAIN-SUFFIX,example.com,DIRECT".to_string());
+    }
+    if REGEX_RULE_TYPES.contains(&upper.as_str()) && regex_lite::Regex::new(parts[1]).is_err() {
+        return Err(format!("invalid regular expression in {upper} rule"));
+    }
+    if parts.len() > 4 || (parts.len() == 4 && !parts[3].eq_ignore_ascii_case("no-resolve")) {
+        return Err("rule has too many parts (expected TYPE,value[,policy][,no-resolve])".to_string());
     }
     Ok(())
+}
+
+/// Extract the policy target of a simple (non-composite) rule, if it names one.
+fn rule_policy(rule: &str) -> Option<String> {
+    let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
+    let kind = parts.first()?.to_ascii_uppercase();
+    if ["AND", "OR", "NOT"].contains(&kind.as_str()) {
+        // AND,((...),(...)),policy: the policy follows the closing paren.
+        let close = rule.rfind(')')?;
+        let tail = rule[close + 1..].trim_start_matches(',').trim();
+        return (!tail.is_empty() && !tail.eq_ignore_ascii_case("no-resolve")).then(|| tail.to_string());
+    }
+    let idx = if kind == "MATCH" { 1 } else { 2 };
+    let policy = parts.get(idx)?;
+    (!policy.is_empty() && !policy.eq_ignore_ascii_case("no-resolve")).then(|| policy.to_string())
+}
+
+/// Targets that always exist without being defined as a proxy or group.
+const BUILTIN_POLICIES: [&str; 5] = ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL"];
+
+/// Extract host and port from an http(s) URL, stripping userinfo. Returns
+/// None when the authority cannot be parsed.
+fn url_host_port(url: &str) -> Option<(std::string::String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port: u16 = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    if let Some(inner) = hostport.strip_prefix('[') {
+        // IPv6 literal: [::1]:8443
+        let (v6, tail) = inner.split_once(']')?;
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
+        return Some((v6.to_string(), port));
+    }
+    match hostport.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((h.to_string(), p.parse().ok()?))
+        }
+        _ => Some((hostport.to_string(), default_port)),
+    }
+}
+
+/// True when the address is loopback, private, link-local or otherwise not a
+/// public unicast target a subscription should come from.
+fn ip_not_public(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0
+                || o[0] == 10
+                || o[0] == 127
+                || (o[0] == 100 && o[1] & 0xC0 == 64)
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 224
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_not_public(&std::net::IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link local
+        }
+    }
+}
+
+/// SSRF guard for import_profile: the confirmation gate asks a human, but the
+/// URL itself should never point at loopback, private or link-local targets
+/// (cloud metadata endpoints included). DNS results must be public too.
+async fn guard_subscription_url(url: &str) -> Result<(), String> {
+    let Some((host, port)) = url_host_port(url) else {
+        return Err("could not parse the subscription url host".to_string());
+    };
+    if host.is_empty() {
+        return Err("could not parse the subscription url host".to_string());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip_not_public(&ip) {
+            return Err(format!("subscription url points at a non-public address: {host}"));
+        }
+        return Ok(());
+    }
+    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") || !host.contains('.') {
+        return Err(format!("subscription url host is not a public host: {host}"));
+    }
+    let resolved = tokio::net::lookup_host((host.as_str(), port)).await;
+    match resolved {
+        Ok(addrs) => {
+            let addrs: Vec<_> = addrs.collect();
+            if addrs.is_empty() {
+                return Err(format!("subscription host does not resolve: {host}"));
+            }
+            if let Some(bad) = addrs.iter().map(|a| a.ip()).find(ip_not_public) {
+                return Err(format!("subscription host resolves to a non-public address: {bad}"));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("subscription host does not resolve: {host} ({e})")),
+    }
+}
+
+impl ClashVergeMcp {
+    /// Reject rules whose policy target is neither a builtin nor a known
+    /// proxy/group name. Skipped (not failed) when the core cannot be asked,
+    /// so a core outage never blocks rule edits; the core's own apply-time
+    /// validation remains the backstop.
+    async fn check_rule_policy(&self, rule: &str) -> Result<(), String> {
+        let Some(policy) = rule_policy(rule) else {
+            return Ok(());
+        };
+        if BUILTIN_POLICIES.contains(&policy.to_ascii_uppercase().as_str()) {
+            return Ok(());
+        }
+        let Ok(proxies) = self.state.core.proxies().await else {
+            return Ok(());
+        };
+        let known = proxies
+            .get("proxies")
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| p.contains_key(&policy));
+        if known {
+            Ok(())
+        } else {
+            Err(format!("policy or proxy group not found: {policy}"))
+        }
+    }
 }
 
 /// State shared by every MCP session on this server.
@@ -87,12 +264,22 @@ pub struct SharedState {
     pub audit: Option<AuditLog>,
     pub require_confirmation: bool,
     pub confirmation_ttl: std::time::Duration,
+    /// When true every write tool is rejected; only queries are served.
+    pub read_only: bool,
 }
 
 impl SharedState {
     fn audit(&self, tool: &str, args: &str, outcome: &str, detail: Option<&str>) {
         if let Some(log) = &self.audit {
             log.record(tool, args, outcome, detail);
+        }
+    }
+
+    const fn ensure_writable(&self) -> Result<(), &'static str> {
+        if self.read_only {
+            Err("server is in read-only mode: only query tools are available")
+        } else {
+            Ok(())
         }
     }
 }
@@ -137,6 +324,24 @@ pub struct ProviderRequest {
 pub struct SwitchProfileRequest {
     /// Profile uid from list_profiles
     pub uid: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+pub struct ReadContentRequest {
+    /// Return secrets in clear text (debugging only). Default false: passwords,
+    /// UUIDs and subscription tokens are masked before the content is returned.
+    #[serde(default)]
+    pub include_secrets: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ProfileContentRequest {
+    /// Profile uid from list_profiles
+    pub uid: String,
+    /// Return secrets in clear text (debugging only). Default false: passwords,
+    /// UUIDs and subscription tokens are masked before the content is returned.
+    #[serde(default)]
+    pub include_secrets: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -224,6 +429,33 @@ pub struct ClashVergeMcp {
     // Read through the `#[tool_handler]`-generated dispatch; clippy cannot see it.
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
+}
+
+/// Mask credentials in config/YAML text before handing it to an MCP client:
+/// values of sensitive keys, passwords in `scheme://user:pass@host` URLs, and
+/// token-like URL query parameters. Applied by default by the content-read
+/// tools so secrets do not flow into a (possibly cloud) client's context.
+fn redact_secrets(text: &str) -> std::string::String {
+    // YAML-style sensitive keys (mihomo: password, uuid, psk, private-key, ...)
+    let keys = regex_lite::Regex::new(
+        r"(?im)^(\s*[-\w]*(?:password|passwd|uuid|secret|token|private[-_]?key|psk|auth)[-\w]*\s*:\s*)\S.*$",
+    );
+    let text = match &keys {
+        Ok(re) => re.replace_all(text, "${1}\"***\"").into_owned(),
+        Err(_) => text.to_string(),
+    };
+    // Password inside userinfo of a URL: scheme://user:pass@host
+    let userinfo = regex_lite::Regex::new(r"://([^:/\s@]+):([^@/\s]+)@");
+    let text = match &userinfo {
+        Ok(re) => re.replace_all(&text, "://${1}:***@").into_owned(),
+        Err(_) => text,
+    };
+    // Token-like URL query parameters: ?token=...&key=...
+    let query = regex_lite::Regex::new(r"(?i)([?&](?:token|password|passwd|secret|key)=)[^&\s]+");
+    match &query {
+        Ok(re) => re.replace_all(&text, "${1}***").into_owned(),
+        Err(_) => text,
+    }
 }
 
 fn internal(context: &str, error: anyhow::Error) -> McpError {
@@ -548,6 +780,10 @@ impl ClashVergeMcp {
     /// only when confirmation is disabled, otherwise register a token.
     async fn gated(&self, tool: &str, args: &str, action: PendingAction) -> Result<CallToolResult, McpError> {
         self.state.audit(tool, args, "requested", None);
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state.audit(tool, args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         if !self.state.require_confirmation {
             return match execute_action(&self.state, &action).await {
                 Ok(value) => {
@@ -890,16 +1126,26 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Read the fully rendered running config as YAML text. NOTE: contains proxy server credentials and subscription details."
+        description = "Read the fully rendered running config as YAML text. Credentials (passwords, UUIDs, subscription tokens) are masked by default; pass include_secrets=true only for debugging."
     )]
-    async fn get_runtime_yaml(&self) -> Result<CallToolResult, McpError> {
+    async fn get_runtime_yaml(
+        &self,
+        Parameters(req): Parameters<ReadContentRequest>,
+    ) -> Result<CallToolResult, McpError> {
         let Some(verge) = self.state.verge.clone() else {
             return err("app-level tools are not available in this build");
         };
+        let include_secrets = req.include_secrets.unwrap_or(false);
         match verge.runtime_yaml().await {
             Ok(yaml) => {
-                self.state.audit("get_runtime_yaml", "{}", "ok", None);
-                Ok(CallToolResult::success(vec![ContentBlock::text(yaml)]))
+                self.state.audit(
+                    "get_runtime_yaml",
+                    "{}",
+                    "ok",
+                    Some(if include_secrets { "unredacted" } else { "redacted" }),
+                );
+                let text = if include_secrets { yaml } else { redact_secrets(&yaml) };
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Err(e) => {
                 self.state
@@ -919,20 +1165,27 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Read the raw YAML content of a stored profile by uid. NOTE: contains subscription credentials."
+        description = "Read the raw YAML content of a stored profile by uid. Credentials (passwords, UUIDs, subscription tokens) are masked by default; pass include_secrets=true only for debugging."
     )]
     async fn get_profile_content(
         &self,
-        Parameters(req): Parameters<SwitchProfileRequest>,
+        Parameters(req): Parameters<ProfileContentRequest>,
     ) -> Result<CallToolResult, McpError> {
         let args = json!({ "uid": req.uid }).to_string();
         let Some(verge) = self.state.verge.clone() else {
             return err("app-level tools are not available in this build");
         };
+        let include_secrets = req.include_secrets.unwrap_or(false);
         match verge.profile_content(req.uid.trim()).await {
             Ok(yaml) => {
-                self.state.audit("get_profile_content", &args, "ok", None);
-                Ok(CallToolResult::success(vec![ContentBlock::text(yaml)]))
+                self.state.audit(
+                    "get_profile_content",
+                    &args,
+                    "ok",
+                    Some(if include_secrets { "unredacted" } else { "redacted" }),
+                );
+                let text = if include_secrets { yaml } else { redact_secrets(&yaml) };
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Err(e) => {
                 self.state
@@ -967,6 +1220,10 @@ impl ClashVergeMcp {
     )]
     async fn save_scene(&self, Parameters(req): Parameters<SaveSceneRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name, "description": req.description }).to_string();
+        if let Err(reason) = self.state.ensure_writable() {
+            self.state.audit("save_scene", &args, "rejected", Some(reason));
+            return err(reason.to_string());
+        }
         let Some(store) = &self.state.scenes else {
             return err("scene tools are not available in this build");
         };
@@ -1189,6 +1446,11 @@ impl ClashVergeMcp {
         Parameters(req): Parameters<SetMixedPortRequest>,
     ) -> Result<CallToolResult, McpError> {
         let args = json!({ "port": req.port }).to_string();
+        if req.port == 0 {
+            self.state
+                .audit("set_mixed_port", &args, "rejected", Some("port out of range"));
+            return err("port must be in 1..=65535");
+        }
         if self.state.verge.is_none() {
             return err("app-level tools are not available in this build");
         }
@@ -1209,6 +1471,11 @@ impl ClashVergeMcp {
             self.state
                 .audit("import_profile", &args, "rejected", Some("invalid url"));
             return err("subscription url must start with http:// or https://");
+        }
+        if let Err(reason) = guard_subscription_url(&url).await {
+            self.state
+                .audit("import_profile", &args, "rejected", Some(&reason));
+            return err(reason);
         }
         if self.state.verge.is_none() {
             return err("app-level tools are not available in this build");
@@ -1298,8 +1565,12 @@ impl ClashVergeMcp {
         let args = json!({ "rule": req.rule, "position": req.position }).to_string();
         let rule = req.rule.trim().to_string();
         if let Err(reason) = validate_rule(&rule) {
-            self.state.audit("add_custom_rule", &args, "rejected", Some(reason));
-            return err(reason.to_string());
+            self.state.audit("add_custom_rule", &args, "rejected", Some(&reason));
+            return err(reason);
+        }
+        if let Err(reason) = self.check_rule_policy(&rule).await {
+            self.state.audit("add_custom_rule", &args, "rejected", Some(&reason));
+            return err(reason);
         }
         let position = req.position.as_deref().unwrap_or("first").trim().to_ascii_lowercase();
         if !["first", "last"].contains(&position.as_str()) {
@@ -1385,7 +1656,13 @@ impl ClashVergeMcp {
 #[tool_handler]
 impl ServerHandler for ClashVergeMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
+        )
             .with_server_info(Implementation::new("clash-verge-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Control the Clash Verge Mihomo core: inspect proxies, connections, rules and \
@@ -1396,5 +1673,204 @@ impl ServerHandler for ClashVergeMcp {
                  health-checked and rolled back on failure. Every call is recorded in the audit log."
                     .to_string(),
             )
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let mut resources = vec![
+            Resource::new("clash-verge://state", "core-state")
+                .with_description("Live core state: version, outbound mode, connection and traffic snapshot (JSON)")
+                .with_mime_type("application/json"),
+            Resource::new("clash-verge://rules", "rules")
+                .with_description("The rules currently loaded in the core (JSON)")
+                .with_mime_type("application/json"),
+        ];
+        if self.state.scenes.is_some() {
+            resources.push(
+                Resource::new("clash-verge://scenes", "scenes")
+                    .with_description("Saved scenes: named node/mode snapshots that can be applied later (JSON)")
+                    .with_mime_type("application/json"),
+            );
+        }
+        Ok(ListResourcesResult {
+            resources,
+            ..Default::default()
+        })
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let uri = request.uri.as_str();
+        let body: serde_json::Value = match uri {
+            "clash-verge://state" => {
+                let version = self.state.core.version().await.unwrap_or_default();
+                let config = self.state.core.base_config().await.unwrap_or_default();
+                let connections = self.state.core.connections().await.unwrap_or_default();
+                let conn_count = connections
+                    .get("connections")
+                    .and_then(|c| c.as_array())
+                    .map_or(0, |a| a.len());
+                json!({
+                    "version": version,
+                    "mode": config.get("mode"),
+                    "active_connections": conn_count,
+                    "download_total": connections.get("downloadTotal"),
+                    "upload_total": connections.get("uploadTotal"),
+                    "memory": connections.get("memory"),
+                })
+            }
+            "clash-verge://rules" => self
+                .state
+                .core
+                .rules()
+                .await
+                .map_err(|e| internal("read rules resource", e))?,
+            "clash-verge://scenes" => {
+                let Some(store) = &self.state.scenes else {
+                    return Err(McpError::invalid_params(
+                        "unknown resource uri",
+                        Some(json!({ "uri": uri })),
+                    ));
+                };
+                let scenes = store
+                    .load()
+                    .map_err(|e| internal("read scenes resource", e))?;
+                json!({ "scenes": scenes.values().collect::<Vec<_>>() })
+            }
+            _ => {
+                return Err(McpError::invalid_params(
+                    "unknown resource uri",
+                    Some(json!({ "uri": uri })),
+                ));
+            }
+        };
+        self.state.audit("read_resource", &json!({ "uri": uri }).to_string(), "ok", None);
+        let text = serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string());
+        Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+            vec![ResourceContents::text(text, uri)],
+        )))
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(ListPromptsResult {
+            prompts: vec![
+                Prompt::new(
+                    "network-diagnosis",
+                    Some("Diagnose why a site or the whole connection is failing, using the core's live state"),
+                    Some(vec![PromptArgument::new("target")
+                        .with_description("Domain or URL that misbehaves (optional; omit for a general check)")
+                        .with_required(false)]),
+                ),
+                Prompt::new(
+                    "latency-node-selection",
+                    Some("Latency-test a proxy group and switch it to the fastest working node"),
+                    Some(vec![PromptArgument::new("group")
+                        .with_description("Proxy group to test (required)")
+                        .with_required(true)]),
+                ),
+            ],
+            ..Default::default()
+        })
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        let arg = |key: &str| {
+            request
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let text = match request.name.as_str() {
+            "network-diagnosis" => {
+                let target = arg("target");
+                let focus = target.as_deref().map_or_else(
+                    || "The user reports general connectivity trouble.".to_string(),
+                    |t| format!("The user reports trouble reaching: {t}."),
+                );
+                format!(
+                    "{focus} Diagnose it step by step with the Clash Verge MCP tools:\n\
+                     1. Read the clash-verge://state resource: is the core up and which mode is active?\n\
+                     2. Call get_runtime_logs for recent core errors.\n\
+                     3. Call list_connections (or read state again) to see whether flows are being established.\n\
+                     4. Call list_rules to find which rule matches the target and which policy it lands on.\n\
+                     5. Call list_proxies and, if a group looks wrong, delay_group to test its nodes.\n\
+                     6. Summarize the likely cause and propose the minimal fix. Do not change anything without asking the user first."
+                )
+            }
+            "latency-node-selection" => {
+                let Some(group) = arg("group") else {
+                    return Err(McpError::invalid_params(
+                        "missing required argument",
+                        Some(json!({ "argument": "group" })),
+                    ));
+                };
+                format!(
+                    "Pick the fastest working node in the proxy group \"{group}\":\n\
+                     1. Call delay_group with group \"{group}\" to latency-test every node.\n\
+                     2. Ignore timeout entries (delay 0 or errors) and rank the rest by latency.\n\
+                     3. Report the top 3 candidates with their delays.\n\
+                     4. Ask the user which one to use, then call select_node to apply it."
+                )
+            }
+            _ => {
+                return Err(McpError::invalid_params(
+                    "unknown prompt",
+                    Some(json!({ "name": request.name })),
+                ));
+            }
+        };
+        Ok(GetPromptResponse::Complete(GetPromptResult::new(vec![
+            PromptMessage::new_text(Role::User, text),
+        ])))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rule_rejects_bad_forms() {
+        assert!(validate_rule("DOMAIN,example.com,DIRECT").is_ok());
+        assert!(validate_rule("AND,((DOMAIN,a.com),(DOMAIN,b.com)),REJECT").is_ok());
+        assert!(validate_rule("BOGUS-TYPE,example.com,DIRECT").is_err());
+        assert!(validate_rule("DOMAIN,,DIRECT").is_err());
+        assert!(validate_rule("DOMAIN-REGEX,(,DIRECT").is_err());
+        assert!(validate_rule("AND,(((DOMAIN,a.com),(DOMAIN,b.com)),DIRECT").is_err());
+        assert!(validate_rule("DOMAIN,example.com,DIRECT,extra").is_err());
+    }
+
+    #[test]
+    fn redact_masks_credentials() {
+        let yaml = "proxies:\n  - name: a\n    password: hunter2\n    uuid: 1111-2222\n    url: https://sub.example.com/get?token=abcdef&x=1\n    server: https://user:pw@host.example.com\n";
+        let out = redact_secrets(yaml);
+        assert!(!out.contains("hunter2"));
+        assert!(!out.contains("1111-2222"));
+        assert!(!out.contains("abcdef"));
+        assert!(!out.contains("user:pw@"));
+        assert!(out.contains("https://sub.example.com/get?token=***&x=1"));
+        assert!(out.contains("name: a"));
+    }
+
+    #[test]
+    fn redact_leaves_normal_content() {
+        let yaml = "mode: rule\nmixed-port: 7897\nrules:\n  - DOMAIN,example.com,DIRECT\n";
+        assert_eq!(redact_secrets(yaml), yaml);
     }
 }
