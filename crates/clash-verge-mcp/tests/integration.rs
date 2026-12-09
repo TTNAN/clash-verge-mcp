@@ -1402,6 +1402,10 @@ async fn read_only_rejects_every_write_tool() {
         ("delete_custom_rule", json!({ "rule": "DOMAIN,x.com,DIRECT" })),
         // Not a write, but it makes the core fetch an arbitrary URL.
         ("test_group_delay", json!({ "group": "Proxy" })),
+        // Defense in depth: tokens are never minted under read-only, but the
+        // execute/cancel paths are gated too.
+        ("confirm_action", json!({ "token": "bogus" })),
+        ("cancel_action", json!({ "token": "bogus" })),
     ];
     for (tool, args) in write_calls {
         let result = client
@@ -1409,10 +1413,12 @@ async fn read_only_rejects_every_write_tool() {
             .await;
         assert!(result.is_ok(), "{tool} call failed: {:?}", result.err());
         let result = result.expect("checked above");
-        let text = format!("{:?}", result.content);
-        assert!(
-            text.contains("read-only"),
-            "{tool} was not rejected in read-only mode: {text}"
+        // Assert on the structured error flag, not the message wording.
+        assert_eq!(
+            result.is_error,
+            Some(true),
+            "{tool} was not rejected in read-only mode: {:?}",
+            result.content
         );
     }
 

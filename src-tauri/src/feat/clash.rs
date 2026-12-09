@@ -103,13 +103,21 @@ pub async fn change_clash_mode(mode: String) -> Result<(), String> {
             clash.edit_draft(|d| d.0.clone_from(&prev_committed));
             clash.apply();
             rollback = Some(match &old_mode {
-                Some(old) => match handle::Handle::mihomo()
-                    .patch_base_config(&serde_json::json!({ "mode": old }))
+                Some(old) => {
+                    // Bound the rollback: the write lock is held across this
+                    // network await, so a hung core must not stall every
+                    // config save forever.
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        handle::Handle::mihomo().patch_base_config(&serde_json::json!({ "mode": old })),
+                    )
                     .await
-                {
-                    Ok(()) => format!("core restored to {}", old.as_str()),
-                    Err(e) => format!("core rollback FAILED: {e}"),
-                },
+                    {
+                        Ok(Ok(())) => format!("core restored to {}", old.as_str()),
+                        Ok(Err(e)) => format!("core rollback FAILED: {e}"),
+                        Err(_) => "core rollback TIMED OUT after 10s".to_string(),
+                    }
+                }
                 None => "core rollback skipped (previous mode unknown)".to_string(),
             });
         }
@@ -178,13 +186,18 @@ pub async fn change_clash_log_level(level: String) -> Result<(), String> {
             clash.edit_draft(|d| d.0.clone_from(&prev_committed));
             clash.apply();
             rollback = Some(match &old_level {
-                Some(old) => match handle::Handle::mihomo()
-                    .patch_base_config(&serde_json::json!({ "log-level": old }))
+                Some(old) => {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        handle::Handle::mihomo().patch_base_config(&serde_json::json!({ "log-level": old })),
+                    )
                     .await
-                {
-                    Ok(()) => format!("core restored to {}", old.as_str()),
-                    Err(e) => format!("core rollback FAILED: {e}"),
-                },
+                    {
+                        Ok(Ok(())) => format!("core restored to {}", old.as_str()),
+                        Ok(Err(e)) => format!("core rollback FAILED: {e}"),
+                        Err(_) => "core rollback TIMED OUT after 10s".to_string(),
+                    }
+                }
                 None => "core rollback skipped (previous level unknown)".to_string(),
             });
         }
