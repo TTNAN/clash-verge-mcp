@@ -33,7 +33,11 @@ interface Props {
 const SettingMcp = ({ onError }: Props) => {
   const { t } = useTranslation()
   const [state, setState] = useState<McpStateView | null>(null)
-  const [audit, setAudit] = useState<McpAuditEntryView[]>([])
+  // entryKey is assigned at fetch time: identical calls (same second, tool,
+  // args) would otherwise collide on the React key.
+  const [audit, setAudit] = useState<
+    (McpAuditEntryView & { entryKey: string })[]
+  >([])
   const [tokenVisible, setTokenVisible] = useState(false)
   const [confirmRegenerate, setConfirmRegenerate] = useState(false)
   const [portText, setPortText] = useState('')
@@ -46,7 +50,12 @@ const SettingMcp = ({ onError }: Props) => {
       ])
       setState(nextState)
       setPortText(String(nextState.port))
-      setAudit(entries)
+      setAudit(
+        entries.map((entry, position) => ({
+          ...entry,
+          entryKey: `${position}-${entry.ts_unix}`,
+        })),
+      )
     } catch (err: any) {
       onError(err)
     }
@@ -345,8 +354,7 @@ const SettingMcp = ({ onError }: Props) => {
         <Box sx={{ px: 2, pb: 1 }}>
           {audit.map((entry) => (
             <Typography
-              // args + outcome included: rapid identical calls can share a second
-              key={`${entry.ts_unix}-${entry.tool}-${entry.outcome}-${entry.args}`}
+              key={entry.entryKey}
               variant="caption"
               component="div"
               sx={{

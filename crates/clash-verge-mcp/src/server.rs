@@ -460,9 +460,10 @@ fn redact_secrets(text: &str) -> std::string::String {
 
 /// Mask credentials inside URLs: base64 share links (vmess://, ss:// - the
 /// whole payload is credentials, so it is masked whole rather than decoded),
-/// any userinfo (`scheme://user[:pass]@`, where vless/trojan put the UUID or
-/// password), token-like query parameters and long token-looking path
-/// segments. Best-effort: unusual subscription link formats may still leak.
+/// any userinfo in any scheme (`scheme://user[:pass]@`, where vless/trojan
+/// put the UUID or password), and for http(s) URLs every sensitive query
+/// value and every path segment of 8+ characters (subscription tokens hide
+/// at any path depth). Best-effort: unusual link formats may still leak.
 fn redact_url_text(text: &str) -> std::string::String {
     static SHARE: OnceLock<regex_lite::Regex> = OnceLock::new();
     let share = SHARE.get_or_init(|| {
@@ -476,21 +477,66 @@ fn redact_url_text(text: &str) -> std::string::String {
     });
     let text = userinfo.replace_all(&text, "://***@").into_owned();
 
-    static QUERY: OnceLock<regex_lite::Regex> = OnceLock::new();
-    let query = QUERY.get_or_init(|| {
-        regex_lite::Regex::new(r"(?i)([?&](?:token|password|passwd|secret|key|auth|code|id|sig)=)[^&\s]+")
-            .expect("static redaction regex must compile")
+    static URL: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let url = URL.get_or_init(|| {
+        regex_lite::Regex::new(r#"(?i)https?://[^\s"'<>]+"#).expect("static redaction regex must compile")
     });
-    let text = query.replace_all(&text, "${1}***").into_owned();
+    let mut out = std::string::String::with_capacity(text.len() + 8);
+    let mut last = 0;
+    for m in url.find_iter(&text) {
+        out.push_str(&text[last..m.start()]);
+        out.push_str(&mask_http_url(m.as_str()));
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
 
-    // Any http(s) path segment of 8+ chars is treated as a potential token:
-    // subscription URLs routinely carry the token in the path, at any depth.
-    static PATH: OnceLock<regex_lite::Regex> = OnceLock::new();
-    let path = PATH.get_or_init(|| {
-        regex_lite::Regex::new(r"(https?://[^\s?#/]*(?:/[A-Za-z0-9_-]{1,7})*)/[A-Za-z0-9_-]{8,}")
-            .expect("static redaction regex must compile")
+/// Mask one http(s) URL: sensitive query values (any key containing token,
+/// pass, pwd, secret, auth, code, sig, sub, key, id or uuid) and every path
+/// segment of 8+ characters.
+fn mask_http_url(url: &str) -> std::string::String {
+    static QUERY_KEY: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let query_key = QUERY_KEY.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)([?&][A-Za-z0-9_-]*(?:token|pass|pwd|secret|auth|code|sig|sub|key|id|uuid)[A-Za-z0-9_-]*=)[^&\s]*",
+        )
+        .expect("static redaction regex must compile")
     });
-    path.replace_all(&text, "${1}/***").into_owned()
+    let url = query_key.replace_all(url, "${1}***").into_owned();
+
+    let (base, rest) = match url.find(['?', '#']) {
+        Some(i) => (&url[..i], &url[i..]),
+        None => (url.as_str(), ""),
+    };
+    let Some(scheme_end) = base.find("://") else {
+        return url;
+    };
+    let after_authority = &base[scheme_end + 3..];
+    let Some(slash) = after_authority.find('/') else {
+        return url;
+    };
+    let (authority, path) = (&after_authority[..slash], &after_authority[slash..]);
+    let masked_path = path
+        .split('/')
+        .map(|seg| if seg.chars().count() >= 8 { "***" } else { seg })
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{}://{}{}{}", &base[..scheme_end], authority, masked_path, rest)
+}
+
+/// Reduce a URL to its scheme and authority (host[:port]); everything after
+/// is dropped. Used for list_profiles, where the subscription URL's path and
+/// query routinely carry the token and masking must not be best-effort.
+fn redact_url_to_host(url: &str) -> std::string::String {
+    let Some(scheme_end) = url.find("://") else {
+        return "***".to_string();
+    };
+    let after = &url[scheme_end + 3..];
+    let authority: &str = after.split(['/', '?', '#']).next().unwrap_or(after);
+    // Never keep credentials in the authority either.
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{}://{}", &url[..scheme_end], host)
 }
 
 /// Redact credential-bearing `url` string fields anywhere in a JSON payload
@@ -501,7 +547,7 @@ fn redact_profile_urls(value: &mut serde_json::Value) {
             for (k, v) in map.iter_mut() {
                 if k == "url" {
                     if let Some(s) = v.as_str() {
-                        *v = serde_json::Value::String(redact_url_text(s));
+                        *v = serde_json::Value::String(redact_url_to_host(s));
                     }
                 } else {
                     redact_profile_urls(v);
@@ -1744,6 +1790,12 @@ impl ClashVergeMcp {
         description = "Execute a destructive action previously registered by a destructive tool, using its single-use confirmation token."
     )]
     async fn confirm_action(&self, Parameters(req): Parameters<ConfirmRequest>) -> Result<CallToolResult, McpError> {
+        // Defense in depth: confirmation tokens are only minted by gated()
+        // (already read-only aware) and cleared on restart, but the execute
+        // path itself must not run writes under read-only either.
+        if let Some(rejection) = self.read_only_rejection("confirm_action", "{token:...}") {
+            return rejection;
+        }
         let Some(action) = self.state.confirmations.take(req.token.trim()) else {
             self.state.audit(
                 "confirm_action",
@@ -1769,6 +1821,9 @@ impl ClashVergeMcp {
 
     #[tool(description = "Cancel a pending destructive action, invalidating its confirmation token.")]
     async fn cancel_action(&self, Parameters(req): Parameters<ConfirmRequest>) -> Result<CallToolResult, McpError> {
+        if let Some(rejection) = self.read_only_rejection("cancel_action", "{token:...}") {
+            return rejection;
+        }
         match self.state.confirmations.take(req.token.trim()) {
             Some(action) => {
                 self.state.audit("cancel_action", &action.describe(), "ok", None);
@@ -2044,6 +2099,25 @@ mod tests {
         assert!(out.contains("?auth=***&id=***"), "{out}");
         // Short human-readable segments survive.
         assert!(out.contains("/a/b/"), "{out}");
+
+        // Every long segment is masked, not just the first; dots do not
+        // exempt a segment; key names are matched by substring.
+        let text = "https://h.example.com/token1aaa/token2bbb?sub=zzz&pwd=qq&token2=ww";
+        let out = redact_secrets(text);
+        assert!(out.contains("https://h.example.com/***/***"), "{out}");
+        assert!(out.contains("?sub=***&pwd=***&token2=***"), "{out}");
+        let text = "https://h.example.com/abc.def12/x";
+        let out = redact_secrets(text);
+        assert!(out.contains("https://h.example.com/***/x"), "{out}");
+    }
+
+    #[test]
+    fn redact_url_to_host_keeps_only_authority() {
+        assert_eq!(
+            redact_url_to_host("https://user:pw@sub.example.com:8443/tok/en?token=x"),
+            "https://sub.example.com:8443"
+        );
+        assert_eq!(redact_url_to_host("not-a-url"), "***");
     }
 
     #[test]
@@ -2054,10 +2128,7 @@ mod tests {
         });
         redact_profile_urls(&mut value);
         let items = value["items"].as_array().unwrap();
-        assert_eq!(
-            items[0]["url"].as_str().unwrap(),
-            "https://sub.example.com/get?token=***&x=1"
-        );
+        assert_eq!(items[0]["url"].as_str().unwrap(), "https://sub.example.com");
         assert_eq!(items[0]["uid"].as_str().unwrap(), "u1");
         assert!(value["current"].is_null());
     }
