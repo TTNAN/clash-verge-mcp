@@ -22,7 +22,9 @@
 ## 相比上游新增
 
 - **44 个 MCP 工具**：节点与策略组管理、延迟测试、连接与流量查看、规则/规则集查询、运行模式切换（与 GUI 状态同步）、内核日志级别在线修改、自定义规则增删（写入全局 Merge 配置并自动校验应用）、系统代理与 TUN 开关、端口设置、订阅的查看/新增/导入/更新/切换/删除、配置场景（scenes）的保存与一键切换等；附带独立命令行工具 clash-verge-cli，无需 AI 客户端也能调用全部能力。
-- **MCP 设置页**：应用内"设置 → MCP 服务器"一键启停、修改端口、查看/重新生成令牌、查看最近调用审计记录。
+- **MCP 设置页**：应用内"设置 → MCP 服务器"一键启停、修改端口、查看/重新生成令牌、开关 OAuth / 写确认 / 只读模式、查看最近调用审计记录。
+- **MCP Resources 与 Prompts**：客户端可直接订阅 `clash-verge://state`、`clash-verge://rules`、`clash-verge://scenes` 三个只读资源；内置"网络诊断"与"延迟选点"两个提示词模板，一键发起完整排障/选点流程。
+- **只读模式**：`mcp.json` 设 `"read_only": true`（或设置页开关）后仅查询类工具可用，所有写入一律拒绝，适合暴露给不完全信任的客户端。
 - **OAuth 2.1 授权服务器**（默认关闭，`mcp.json` 中 `oauth_enabled: true` 开启）：动态客户端注册（RFC 7591）、授权码 + PKCE S256、刷新令牌轮换（RFC 6749/7636），让 ChatGPT 工作区等只支持 OAuth 的云端客户端也能接入。
 - **安全层**：
   - 只监听 `127.0.0.1`，且代码强制校验，无法绑定到公网地址；
@@ -41,10 +43,11 @@
 | `Clash.Verge_*_x64-setup.exe` | Windows x64 标准版，系统已装 WebView2 运行时 |
 | `Clash.Verge_*_x64_fixed_webview2-setup.exe` | Windows x64 内置 WebView2 版，免装运行时，体积较大 |
 | `Clash.Verge_*_arm64-setup.exe` / `*_arm64_fixed_webview2-setup.exe` | Windows ARM64，同样分标准/内置 WebView2 两版 |
+| `Clash.Verge_*.dmg` | macOS（Apple Silicon aarch64 / Intel x64） |
 | `Clash.Verge_*.deb` / `Clash.Verge-*.rpm` | Linux（amd64 / arm64 / armhf） |
 | `clash-verge-cli-<目标平台>[.exe]` | 独立命令行工具 clash-verge-cli |
 
-Windows 安装包已内置 clash-verge-cli，装好后位于安装目录的 `resources\clash-verge-cli.exe`（未加入 PATH，可直接在该目录运行，或自行把该目录加入 PATH）。Linux / macOS 用户可从 Release 页单独下载 CLI。
+Windows 安装包已内置 clash-verge-cli，装好后位于安装目录的 `resources\clash-verge-cli.exe`（未加入 PATH，可直接在该目录运行，或自行把该目录加入 PATH）。Linux / macOS 用户可从 Release 页单独下载 CLI。CLI 不带参数运行时会自动读取应用数据目录下的 `mcp.json`（Windows `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\`、macOS `~/Library/Application Support/`、Linux `~/.local/share/` 同名目录），无需手动传令牌；也可用 `CLASH_VERGE_MCP_TOKEN` 环境变量。不建议使用 `--token` 参数，令牌会留在 shell 历史里。
 
 ## 启用与配置
 
@@ -52,14 +55,15 @@ Windows 安装包已内置 clash-verge-cli，装好后位于安装目录的 `res
 2. 打开"启用 MCP 服务器"开关，记下端口（默认 `39127`）和自动生成的 Bearer 令牌。
 3. 端点地址为 `http://127.0.0.1:39127/mcp`。
 
-配置文件位于 `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\mcp.json`，字段说明（一般无需手改）：
+配置文件位于应用数据目录下的 `mcp.json`（Windows `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\`，macOS / Linux 见上文 CLI 说明），字段说明（一般无需手改，前三项设置页都有开关）：
 
 | 字段 | 说明 |
 | :--- | :--- |
 | `enabled` / `port` | 启用开关与监听端口（对应设置页） |
 | `token` | Bearer 令牌（设置页可重新生成） |
 | `require_confirmation` | 破坏性操作是否需要确认令牌（默认开） |
-| `oauth_enabled` | 是否提供 OAuth 2.1 端点（默认关，仅当接入 ChatGPT 等云端客户端时改为 `true`） |
+| `oauth_enabled` | 是否提供 OAuth 2.1 端点（默认关，仅当接入 ChatGPT 等云端客户端时开启） |
+| `read_only` | 只读模式（默认关），开启后所有写入类工具一律拒绝 |
 
 ## 客户端接入
 
@@ -89,6 +93,9 @@ Windows 安装包已内置 clash-verge-cli，装好后位于安装目录的 `res
 - 服务器**只监听本机回环地址**，令牌为高强度随机串，请像对待密码一样对待它。
 - 如需从云端客户端访问，请**只通过文档中的 cloudflared 命名隧道方案**暴露，并建议叠加 Cloudflare WAF 的 IP 白名单；切勿修改代码把服务直接绑到公网。
 - 重新生成令牌会使所有已配置的客户端失效，并**同时吊销全部 OAuth 令牌**（设置页操作前会弹确认框）；OAuth 访问令牌 1 小时过期、刷新令牌 30 天且每次使用即轮换。
+- OAuth 授权页连续输错本地令牌 5 次会锁定 60 秒；动态客户端注册上限 32 个，超出自动淘汰最久未用的。
+- `get_runtime_yaml` / `get_profile_content` 默认对密码、UUID、订阅令牌打码，调试时可传 `include_secrets: true` 取回原文。
+- 自定义规则增删写入的是全局 Merge 配置（YAML）。应用重写该文件时**注释会丢失**（YAML 库不保留注释），需要长期保存说明文字请写在规则本身或外部笔记里。
 
 ## 上游与致谢
 

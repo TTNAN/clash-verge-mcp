@@ -312,9 +312,7 @@ impl VergeApi for VergeAppApi {
                 removed = true;
                 mapping.insert(
                     serde_yaml_ng::Value::from(key),
-                    serde_yaml_ng::Value::Sequence(
-                        rules.into_iter().map(serde_yaml_ng::Value::from).collect(),
-                    ),
+                    serde_yaml_ng::Value::Sequence(rules.into_iter().map(serde_yaml_ng::Value::from).collect()),
                 );
             }
         }

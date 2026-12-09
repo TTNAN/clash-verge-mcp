@@ -12,10 +12,10 @@ use anyhow::Result;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
-        Implementation, ListPromptsResult, ListResourcesResult, PaginatedRequestParams, Prompt,
-        PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
-        ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig,
+        CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation,
+        ListPromptsResult, ListResourcesResult, PaginatedRequestParams, Prompt, PromptArgument, PromptMessage,
+        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, Role,
+        ServerCapabilities, ServerConfig,
     },
     schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler,
 };
@@ -149,7 +149,10 @@ fn url_host_port(url: &str) -> Option<(std::string::String, u16)> {
     if let Some(inner) = hostport.strip_prefix('[') {
         // IPv6 literal: [::1]:8443
         let (v6, tail) = inner.split_once(']')?;
-        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(default_port);
         return Some((v6.to_string(), port));
     }
     match hostport.rsplit_once(':') {
@@ -1473,8 +1476,7 @@ impl ClashVergeMcp {
             return err("subscription url must start with http:// or https://");
         }
         if let Err(reason) = guard_subscription_url(&url).await {
-            self.state
-                .audit("import_profile", &args, "rejected", Some(&reason));
+            self.state.audit("import_profile", &args, "rejected", Some(&reason));
             return err(reason);
         }
         if self.state.verge.is_none() {
@@ -1663,16 +1665,16 @@ impl ServerHandler for ClashVergeMcp {
                 .enable_prompts()
                 .build(),
         )
-            .with_server_info(Implementation::new("clash-verge-mcp", env!("CARGO_PKG_VERSION")))
-            .with_instructions(
-                "Control the Clash Verge Mihomo core: inspect proxies, connections, rules and \
+        .with_server_info(Implementation::new("clash-verge-mcp", env!("CARGO_PKG_VERSION")))
+        .with_instructions(
+            "Control the Clash Verge Mihomo core: inspect proxies, connections, rules and \
                  providers; read and switch the outbound mode; test delays; select nodes; update \
                  providers and geo databases. Disruptive/destructive operations (closing \
                  connections, cache flushes, core restart) return a single-use confirmation token \
                  and only execute via confirm_action. Config writes are snapshotted, \
                  health-checked and rolled back on failure. Every call is recorded in the audit log."
-                    .to_string(),
-            )
+                .to_string(),
+        )
     }
 
     async fn list_resources(
@@ -1738,9 +1740,7 @@ impl ServerHandler for ClashVergeMcp {
                         Some(json!({ "uri": uri })),
                     ));
                 };
-                let scenes = store
-                    .load()
-                    .map_err(|e| internal("read scenes resource", e))?;
+                let scenes = store.load().map_err(|e| internal("read scenes resource", e))?;
                 json!({ "scenes": scenes.values().collect::<Vec<_>>() })
             }
             _ => {
@@ -1750,11 +1750,12 @@ impl ServerHandler for ClashVergeMcp {
                 ));
             }
         };
-        self.state.audit("read_resource", &json!({ "uri": uri }).to_string(), "ok", None);
+        self.state
+            .audit("read_resource", &json!({ "uri": uri }).to_string(), "ok", None);
         let text = serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string());
-        Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
-            vec![ResourceContents::text(text, uri)],
-        )))
+        Ok(ReadResourceResponse::Complete(ReadResourceResult::new(vec![
+            ResourceContents::text(text, uri),
+        ])))
     }
 
     async fn list_prompts(

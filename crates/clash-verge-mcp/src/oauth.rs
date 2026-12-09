@@ -182,20 +182,14 @@ impl OAuthServer {
     /// True when the consent form's token field matches the static token.
     /// True while the consent form is locked out after repeated wrong tokens.
     fn token_locked(&self) -> bool {
-        let guard = self
-            .token_failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.token_failures.lock().unwrap_or_else(|e| e.into_inner());
         guard.1 > now()
     }
 
     /// Record one wrong consent token; locks the form for TOKEN_LOCKOUT_SECS
     /// after MAX_TOKEN_FAILURES consecutive misses.
     fn record_token_failure(&self) {
-        let mut guard = self
-            .token_failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.token_failures.lock().unwrap_or_else(|e| e.into_inner());
         guard.0 += 1;
         if guard.0 >= MAX_TOKEN_FAILURES {
             guard.0 = 0;
@@ -204,10 +198,7 @@ impl OAuthServer {
     }
 
     fn clear_token_failures(&self) {
-        let mut guard = self
-            .token_failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.token_failures.lock().unwrap_or_else(|e| e.into_inner());
         *guard = (0, 0);
     }
 
