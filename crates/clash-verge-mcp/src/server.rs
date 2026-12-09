@@ -461,9 +461,11 @@ fn redact_secrets(text: &str) -> std::string::String {
 /// Mask credentials inside URLs: base64 share links (vmess://, ss:// - the
 /// whole payload is credentials, so it is masked whole rather than decoded),
 /// any userinfo in any scheme (`scheme://user[:pass]@`, where vless/trojan
-/// put the UUID or password), and for http(s) URLs every sensitive query
-/// value and every path segment of 8+ characters (subscription tokens hide
-/// at any path depth). Best-effort: unusual link formats may still leak.
+/// put the UUID or password), sensitive query/fragment values (matched by
+/// key substring, in URLs and in bare query strings), and every path segment
+/// of 8+ characters (subscription tokens hide at any path depth).
+/// Best-effort: unusual link formats may still leak, and the substring key
+/// match may over-mask harmless parameters (audit readability only).
 fn redact_url_text(text: &str) -> std::string::String {
     static SHARE: OnceLock<regex_lite::Regex> = OnceLock::new();
     let share = SHARE.get_or_init(|| {
@@ -477,9 +479,12 @@ fn redact_url_text(text: &str) -> std::string::String {
     });
     let text = userinfo.replace_all(&text, "://***@").into_owned();
 
+    // Any scheme, not just http(s): trojan/hysteria/etc. links can carry
+    // tokens in the path too.
     static URL: OnceLock<regex_lite::Regex> = OnceLock::new();
     let url = URL.get_or_init(|| {
-        regex_lite::Regex::new(r#"(?i)https?://[^\s"'<>]+"#).expect("static redaction regex must compile")
+        regex_lite::Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>]+"#)
+            .expect("static redaction regex must compile")
     });
     let mut out = std::string::String::with_capacity(text.len() + 8);
     let mut last = 0;
@@ -489,17 +494,27 @@ fn redact_url_text(text: &str) -> std::string::String {
         last = m.end();
     }
     out.push_str(&text[last..]);
-    out
+
+    // Standalone pass over the whole text: bare query strings that never
+    // formed a full URL (e.g. "?token=..." fragments in logs) must not leak.
+    static QUERY: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let query = QUERY.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)([?&#][A-Za-z0-9_-]*(?:token|pass|pwd|secret|auth|code|sig|sub|key|id|uuid)[A-Za-z0-9_-]*=)[^&\s]*",
+        )
+        .expect("static redaction regex must compile")
+    });
+    query.replace_all(&out, "${1}***").into_owned()
 }
 
-/// Mask one http(s) URL: sensitive query values (any key containing token,
-/// pass, pwd, secret, auth, code, sig, sub, key, id or uuid) and every path
-/// segment of 8+ characters.
+/// Mask one URL (any scheme): sensitive query/fragment values (any key
+/// containing token, pass, pwd, secret, auth, code, sig, sub, key, id or
+/// uuid) and every path segment of 8+ characters.
 fn mask_http_url(url: &str) -> std::string::String {
     static QUERY_KEY: OnceLock<regex_lite::Regex> = OnceLock::new();
     let query_key = QUERY_KEY.get_or_init(|| {
         regex_lite::Regex::new(
-            r"(?i)([?&][A-Za-z0-9_-]*(?:token|pass|pwd|secret|auth|code|sig|sub|key|id|uuid)[A-Za-z0-9_-]*=)[^&\s]*",
+            r"(?i)([?&#][A-Za-z0-9_-]*(?:token|pass|pwd|secret|auth|code|sig|sub|key|id|uuid)[A-Za-z0-9_-]*=)[^&\s]*",
         )
         .expect("static redaction regex must compile")
     });
@@ -2109,6 +2124,18 @@ mod tests {
         let text = "https://h.example.com/abc.def12/x";
         let out = redact_secrets(text);
         assert!(out.contains("https://h.example.com/***/x"), "{out}");
+
+        // Fragment parameters, bare query strings without a full URL, and
+        // path segments in non-http(s) links are covered too.
+        let text = "https://h.example.com/x#access_token=zzz";
+        let out = redact_secrets(text);
+        assert!(out.contains("#access_token=***"), "{out}");
+        let text = "redirect?token=abc123&x=1 here";
+        let out = redact_secrets(text);
+        assert!(out.contains("?token=***&x=1"), "{out}");
+        let text = "hy2://h.example.com/longtoken9/x";
+        let out = redact_secrets(text);
+        assert!(out.contains("hy2://h.example.com/***/x"), "{out}");
     }
 
     #[test]
