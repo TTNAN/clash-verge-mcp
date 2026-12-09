@@ -89,9 +89,11 @@ pub async fn change_clash_mode(mode: String) -> Result<(), String> {
     // the new mode while the core runs the old one, and any later save would
     // silently persist this failed switch.
     let prev_committed = clash.data_arc().0.clone();
-    // The draft restore on save failure must stay inside the same write-lock
-    // scope as the save itself; re-locking after would leave a window where a
-    // concurrent write could land between the failed save and the restore.
+    // The draft restore AND the core rollback on save failure must stay
+    // inside the same write-lock scope as the save itself; releasing the lock
+    // in between would leave a window where a concurrent mode change could
+    // land between the failed save and the rollback.
+    let mut rollback = None;
     let save_result = {
         let _config_write = Config::lock_config_write().await;
         clash.edit_draft(|d| d.patch_config(&mapping));
@@ -100,25 +102,26 @@ pub async fn change_clash_mode(mode: String) -> Result<(), String> {
         if result.is_err() {
             clash.edit_draft(|d| d.0.clone_from(&prev_committed));
             clash.apply();
+            rollback = Some(match &old_mode {
+                Some(old) => match handle::Handle::mihomo()
+                    .patch_base_config(&serde_json::json!({ "mode": old }))
+                    .await
+                {
+                    Ok(()) => format!("core restored to {}", old.as_str()),
+                    Err(e) => format!("core rollback FAILED: {e}"),
+                },
+                None => "core rollback skipped (previous mode unknown)".to_string(),
+            });
         }
         result
     };
     if let Err(err) = save_result {
+        let rollback = rollback.unwrap_or_else(|| "core rollback not attempted".to_string());
         logging!(
             error,
             Type::Core,
-            "persist clash mode failed: {err:#}; rolling back core mode"
+            "persist clash mode failed: {err:#}; rolled back core mode"
         );
-        let rollback = match &old_mode {
-            Some(old) => match handle::Handle::mihomo()
-                .patch_base_config(&serde_json::json!({ "mode": old }))
-                .await
-            {
-                Ok(()) => format!("core restored to {}", old.as_str()),
-                Err(e) => format!("core rollback FAILED: {e}"),
-            },
-            None => "core rollback skipped (previous mode unknown)".to_string(),
-        };
         logging!(error, Type::Core, "mode change aborted: {rollback}");
         return Err(format!("failed to persist mode (disk unchanged): {err:#}; {rollback}").into());
     }
@@ -165,6 +168,7 @@ pub async fn change_clash_log_level(level: String) -> Result<(), String> {
     // The draft restore on save failure must stay inside the same write-lock
     // scope as the save itself; re-locking after would leave a window where a
     // concurrent write could land between the failed save and the restore.
+    let mut rollback = None;
     let save_result = {
         let _config_write = Config::lock_config_write().await;
         clash.edit_draft(|d| d.patch_config(&mapping));
@@ -173,25 +177,26 @@ pub async fn change_clash_log_level(level: String) -> Result<(), String> {
         if result.is_err() {
             clash.edit_draft(|d| d.0.clone_from(&prev_committed));
             clash.apply();
+            rollback = Some(match &old_level {
+                Some(old) => match handle::Handle::mihomo()
+                    .patch_base_config(&serde_json::json!({ "log-level": old }))
+                    .await
+                {
+                    Ok(()) => format!("core restored to {}", old.as_str()),
+                    Err(e) => format!("core rollback FAILED: {e}"),
+                },
+                None => "core rollback skipped (previous level unknown)".to_string(),
+            });
         }
         result
     };
     if let Err(err) = save_result {
+        let rollback = rollback.unwrap_or_else(|| "core rollback not attempted".to_string());
         logging!(
             error,
             Type::Core,
-            "persist clash log level failed: {err:#}; rolling back core level"
+            "persist clash log level failed: {err:#}; rolled back core level"
         );
-        let rollback = match &old_level {
-            Some(old) => match handle::Handle::mihomo()
-                .patch_base_config(&serde_json::json!({ "log-level": old }))
-                .await
-            {
-                Ok(()) => format!("core restored to {}", old.as_str()),
-                Err(e) => format!("core rollback FAILED: {e}"),
-            },
-            None => "core rollback skipped (previous level unknown)".to_string(),
-        };
         logging!(error, Type::Core, "log level change aborted: {rollback}");
         return Err(format!("failed to persist log level (disk unchanged): {err:#}; {rollback}").into());
     }

@@ -1341,3 +1341,90 @@ async fn verge_write_tools_roundtrip() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn read_only_rejects_every_write_tool() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let verge = Arc::new(MockVerge {
+        current: Mutex::new("sub-a".to_string()),
+        modes: Mutex::new(Vec::new()),
+        core_mode: None,
+        log_level: Mutex::new("info".to_string()),
+        system_proxy: Mutex::new(false),
+        tun_mode: Mutex::new(false),
+        mixed_port: Mutex::new(7897),
+        profiles_store: Mutex::new(vec![("sub-a".to_string(), "Airport A".to_string())]),
+        custom_rules: Mutex::new(Vec::new()),
+    });
+    let mut config = mock_config("secret");
+    config.read_only = true;
+    let server = start(Arc::new(MockCore::default()), Some(verge), config, None)
+        .await
+        .expect("start");
+
+    let transport_config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), transport_config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    // Every tool that mutates state or makes the core fetch a URL must be
+    // rejected in read-only mode.
+    let write_calls: Vec<(&str, Value)> = vec![
+        ("switch_mode", json!({ "mode": "global" })),
+        ("select_node", json!({ "group": "Proxy", "node": "node-a" })),
+        ("set_log_level", json!({ "level": "info" })),
+        ("delete_scene", json!({ "name": "s" })),
+        ("save_scene", json!({ "name": "s", "description": "d" })),
+        ("apply_scene", json!({ "name": "s" })),
+        ("update_proxy_provider", json!({ "name": "p" })),
+        ("healthcheck_proxy_provider", json!({ "name": "p" })),
+        ("update_rule_provider", json!({ "name": "r" })),
+        ("update_geo", json!({})),
+        ("close_all_connections", json!({})),
+        ("close_connection", json!({ "id": "c" })),
+        ("flush_fakeip_cache", json!({})),
+        ("flush_dns_cache", json!({})),
+        ("restart_core", json!({})),
+        ("refresh_profile", json!({ "uid": "u" })),
+        ("switch_profile", json!({ "uid": "u" })),
+        ("set_system_proxy", json!({ "enabled": true })),
+        ("set_tun_mode", json!({ "enabled": true })),
+        ("set_mixed_port", json!({ "port": 7890 })),
+        ("import_profile", json!({ "url": "https://example.com/sub" })),
+        ("create_profile", json!({ "name": "n" })),
+        ("delete_profile", json!({ "uid": "u" })),
+        ("add_custom_rule", json!({ "rule": "DOMAIN,x.com,DIRECT" })),
+        ("delete_custom_rule", json!({ "rule": "DOMAIN,x.com,DIRECT" })),
+        // Not a write, but it makes the core fetch an arbitrary URL.
+        ("test_group_delay", json!({ "group": "Proxy" })),
+    ];
+    for (tool, args) in write_calls {
+        let result = client
+            .call_tool(CallToolRequestParams::new(tool).with_arguments(args.as_object().expect("object").clone()))
+            .await;
+        assert!(result.is_ok(), "{tool} call failed: {:?}", result.err());
+        let result = result.expect("checked above");
+        let text = format!("{:?}", result.content);
+        assert!(
+            text.contains("read-only"),
+            "{tool} was not rejected in read-only mode: {text}"
+        );
+    }
+
+    // Query tools still work.
+    let version = client
+        .call_tool(CallToolRequestParams::new("get_version"))
+        .await
+        .expect("get_version");
+    assert!(
+        format!("{:?}", version.content).contains("v1.19.0-mock"),
+        "query tools must stay available in read-only mode"
+    );
+
+    server.stop().await;
+}
