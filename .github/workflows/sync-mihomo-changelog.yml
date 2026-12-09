@@ -7,9 +7,6 @@ on:
         description: Preview the Changelog diff without creating a PR
         type: boolean
         default: true
-  schedule:
-    # UTC+8 Monday 11:30
-    - cron: '30 3 * * 1'
 
 permissions:
   contents: write
