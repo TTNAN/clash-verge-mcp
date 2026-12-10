@@ -317,6 +317,9 @@ fn mock_config(token: &str) -> McpConfig {
         oauth_enabled: true,
         read_only: false,
         disabled_tool_groups: Vec::new(),
+        require_human_confirmation: false,
+        elicitation_timeout_secs: 120,
+        allowed_hosts: Vec::new(),
     }
 }
 
@@ -1504,7 +1507,10 @@ async fn mcp_rejects_foreign_origin() {
 
 #[tokio::test]
 async fn consent_origin_accepts_tunnel_and_rejects_foreign() {
-    let server = start(Arc::new(MockCore::default()), None, mock_config("static-token"), None)
+    // The tunnel domain must be in allowed_hosts to pass the Host guard.
+    let mut config = mock_config("static-token");
+    config.allowed_hosts = vec!["abc.trycloudflare.com".to_string()];
+    let server = start(Arc::new(MockCore::default()), None, config, None)
         .await
         .expect("start");
     let base = format!("http://{}", server.addr);
@@ -1753,7 +1759,8 @@ async fn diagnose_domain_matches_rule_and_policy() {
     assert!(text.contains("node-a"), "missing resolved endpoint: {text}");
     assert!(text.contains("conn-1"), "missing live connection: {text}");
 
-    // A domain no rule matches falls through to MATCH -> DIRECT.
+    // A domain that hits an undecidable rule (GeoIP) first stops the walk:
+    // the verdict is undecidable, not a guessed fallthrough to MATCH.
     let plain = client
         .call_tool(
             CallToolRequestParams::new("diagnose_domain").with_arguments(
@@ -1766,8 +1773,12 @@ async fn diagnose_domain_matches_rule_and_policy() {
         .await
         .expect("diagnose_domain miss");
     let text = format!("{:?}", plain.content);
-    assert!(text.contains("Match"), "expected Match fallthrough: {text}");
-    assert!(text.contains("DIRECT"), "expected DIRECT policy: {text}");
+    assert!(text.contains("undecidable"), "expected undecidable verdict: {text}");
+    assert!(text.contains("GeoIP"), "expected the blocking rule named: {text}");
+    assert!(
+        !text.contains("String(\"matched\")"),
+        "must not claim a rule match: {text}"
+    );
 
     client.cancel().await.expect("cancel");
     server.stop().await;
@@ -2198,5 +2209,227 @@ async fn elicitation_confirm_executes_and_decline_rejects() {
         "nothing may execute after a decline"
     );
     client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+/// Test client that advertises elicitation but never answers the dialog,
+/// for the unanswered-dialog fail-closed path.
+#[derive(Clone)]
+struct ElicitPendingClient;
+
+impl rmcp::ClientHandler for ElicitPendingClient {
+    fn get_info(&self) -> rmcp::model::ClientConfig {
+        rmcp::model::ClientConfig::new(
+            rmcp::model::ClientCapabilities::builder().enable_elicitation().build(),
+            rmcp::model::Implementation::new("elicit-pending-client", "1.0.0"),
+        )
+    }
+
+    fn create_elicitation(
+        &self,
+        _request: rmcp::model::ElicitRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleClient>,
+    ) -> impl std::future::Future<Output = Result<rmcp::model::ElicitResult, rmcp::ErrorData>> + Send + '_ {
+        std::future::pending::<Result<rmcp::model::ElicitResult, rmcp::ErrorData>>()
+    }
+}
+
+#[tokio::test]
+async fn elicitation_timeout_rejects_without_token() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let core = Arc::new(MockCore::default());
+    let mut config = mock_config("secret");
+    config.elicitation_timeout_secs = 1;
+    let server = start(core.clone(), None, config, None).await.expect("start");
+    let transport_config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), transport_config);
+    let client = ElicitPendingClient.serve(transport).await.expect("mcp handshake");
+
+    let result = client
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections");
+    assert_eq!(result.is_error, Some(true), "unanswered dialog must reject the call");
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("no answer"), "expected unanswered-dialog reason: {text}");
+    assert!(
+        !text.contains("confirmation_required"),
+        "no token may be issued on timeout: {text}"
+    );
+    assert!(
+        core.closed.lock().expect("closed lock").is_empty(),
+        "nothing may execute when the dialog is unanswered"
+    );
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn require_human_confirmation_refuses_token_fallback() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    // A client without elicitation support (plain handler) on a server that
+    // requires in-band human confirmation: refused, no token issued.
+    let core = Arc::new(MockCore::default());
+    let mut config = mock_config("secret");
+    config.require_human_confirmation = true;
+    let server = start(core.clone(), None, config, None).await.expect("start");
+    let transport_config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), transport_config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let result = client
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections");
+    assert_eq!(result.is_error, Some(true), "must refuse without in-band confirmation");
+    let text = format!("{:?}", result.content);
+    assert!(
+        text.contains("require_human_confirmation"),
+        "expected the reason named: {text}"
+    );
+    assert!(
+        !text.contains("confirmation_required"),
+        "no token may be issued: {text}"
+    );
+    assert!(
+        core.closed.lock().expect("closed lock").is_empty(),
+        "nothing may execute without in-band confirmation"
+    );
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn undo_is_per_session_and_checks_current_value() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let core = Arc::new(MockCore::default());
+    let server = start(core.clone(), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let connect = || async {
+        let transport_config =
+            StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+        let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), transport_config);
+        ().serve(transport).await.expect("mcp handshake")
+    };
+    let client_a = connect().await;
+    let client_b = connect().await;
+
+    async fn switch(
+        client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+        mode: &str,
+    ) -> rmcp::model::CallToolResult {
+        client
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new("switch_mode")
+                    .with_arguments(json!({ "mode": mode }).as_object().expect("object").clone()),
+            )
+            .await
+            .expect("switch_mode")
+    }
+    switch(&client_a, "global").await;
+    let undo_b = client_b
+        .call_tool(CallToolRequestParams::new("undo_last_change"))
+        .await
+        .expect("undo b");
+    assert_eq!(undo_b.is_error, Some(true), "client B must not undo client A's change");
+
+    // Client B changes the mode after A: A's undo now refuses to clobber it.
+    switch(&client_b, "direct").await;
+    let undo_a = client_a
+        .call_tool(CallToolRequestParams::new("undo_last_change"))
+        .await
+        .expect("undo a");
+    assert_eq!(
+        undo_a.is_error,
+        Some(true),
+        "undo must refuse when the value changed since"
+    );
+    let text = format!("{:?}", undo_a.content);
+    assert!(
+        text.contains("something else changed it"),
+        "expected the refusal reason: {text}"
+    );
+    assert_eq!(
+        core.mode.lock().expect("mode lock").as_str(),
+        "direct",
+        "client B's change must stay untouched"
+    );
+
+    // Client B's own undo still works: direct -> global.
+    let undo_b = client_b
+        .call_tool(CallToolRequestParams::new("undo_last_change"))
+        .await
+        .expect("undo b2");
+    assert_eq!(
+        undo_b.is_error,
+        Some(false),
+        "client B undo failed: {:?}",
+        undo_b.content
+    );
+    assert_eq!(core.mode.lock().expect("mode lock").as_str(), "global");
+
+    client_a.cancel().await.expect("cancel a");
+    client_b.cancel().await.expect("cancel b");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn host_guard_rejects_foreign_hosts() {
+    // A DNS-rebinding page sends its own domain as Host: 403 before auth.
+    let server = start(Arc::new(MockCore::default()), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let http = reqwest::Client::new();
+    let url = format!("http://{}/healthz", server.addr);
+    let rejected = http
+        .get(&url)
+        .header("authorization", "Bearer secret")
+        .header("host", "attacker.example.com")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(rejected.status(), 403, "foreign Host must be rejected");
+    let ok = http
+        .get(&url)
+        .header("authorization", "Bearer secret")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(ok.status(), 200, "loopback Host must pass");
+    server.stop().await;
+
+    // A configured tunnel domain in allowed_hosts passes the guard.
+    let mut config = mock_config("secret");
+    config.allowed_hosts = vec!["tunnel.example.com".to_string()];
+    let server = start(Arc::new(MockCore::default()), None, config, None)
+        .await
+        .expect("start");
+    let url = format!("http://{}/healthz", server.addr);
+    let tunneled = http
+        .get(&url)
+        .header("authorization", "Bearer secret")
+        .header("host", "tunnel.example.com")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(tunneled.status(), 200, "allowed_hosts entry must pass");
     server.stop().await;
 }

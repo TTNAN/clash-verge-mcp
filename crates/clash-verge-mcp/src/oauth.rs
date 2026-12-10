@@ -201,7 +201,10 @@ impl OAuthServer {
     /// redirect URIs, registration time and live token counts.
     pub fn list_clients(&self) -> serde_json::Value {
         let mut clients: Vec<serde_json::Value> = {
-            let store = self.store.lock().expect("oauth store lock");
+            // Lock poisoning must not panic the server; report it instead.
+            let Ok(store) = self.store.lock() else {
+                return serde_json::json!({ "error": "oauth store unavailable (lock poisoned)" });
+            };
             store
                 .clients
                 .iter()
@@ -231,7 +234,10 @@ impl OAuthServer {
     /// access/refresh token it was ever issued. Returns false when the
     /// client id is unknown.
     pub fn revoke_client(&self, client_id: &str) -> bool {
-        let mut store = self.store.lock().expect("oauth store lock");
+        // Lock poisoning must not panic the server; report failure instead.
+        let Ok(mut store) = self.store.lock() else {
+            return false;
+        };
         if store.clients.remove(client_id).is_none() {
             return false;
         }
