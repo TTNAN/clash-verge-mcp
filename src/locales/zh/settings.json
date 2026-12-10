@@ -162,9 +162,7 @@
         "confirmation": "写操作需确认",
         "confirmationHint": "破坏性和写入类工具会返回一次性令牌，需确认后才执行",
         "readOnly": "只读模式",
-        "readOnlyHint": "仅允许查询工具，所有写入一律拒绝。用于不可信客户端",
-        "humanConfirm": "强制客户端内确认",
-        "humanConfirmHint": "不支持 elicitation 的客户端一律拒绝破坏性操作，不发放回退确认令牌"
+        "readOnlyHint": "仅允许查询工具，所有写入一律拒绝。用于不可信客户端"
       },
       "fields": {
         "port": "监听端口",
@@ -180,7 +178,8 @@
         "disabledGroups": "禁用工具组",
         "disabledGroupsHint": "整组拒绝对应类别的工具，同时从工具清单中隐藏。保存后服务器会重启，进行中的会话与待确认的操作会中断",
         "allowedHosts": "隧道域名白名单",
-        "allowedHostsHint": "经反向隧道访问时填写隧道域名（逗号分隔，直接粘贴完整地址也可以），否则 DNS 重绑定防护会拒绝请求。保存后服务器会重启，进行中的会话与待确认的操作会中断"
+        "allowedHostsHint": "经反向隧道访问时填写隧道域名（逗号分隔，直接粘贴完整地址也可以），否则 DNS 重绑定防护会拒绝请求。保存后服务器会重启，进行中的会话与待确认的操作会中断",
+        "confirmMode": "破坏性操作确认方式"
       },
       "statuses": {
         "listening": "监听中：{{addr}}",
@@ -227,6 +226,26 @@
         "write": "写入",
         "destructive": "破坏性",
         "network": "联网"
+      },
+      "confirmModes": {
+        "native": "应用内对话框（默认）",
+        "token": "AI 自我确认（一次性令牌）",
+        "strict": "仅人工确认"
+      },
+      "confirmModeHints": {
+        "native": "不支持 elicitation 的客户端会弹出应用内对话框，由你手动放行或拒绝",
+        "token": "无人工确认通道时发放一次性令牌，AI 客户端可自行确认（风险较高）",
+        "strict": "只接受 elicitation 或应用内对话框的人工确认，其他一律拒绝"
+      },
+      "confirmDialog": {
+        "title": "MCP 操作确认",
+        "remoteWarning": "该请求来自远程客户端（经隧道连接），请谨慎放行",
+        "clientUnknown": "未知客户端",
+        "callerToken": "本地令牌客户端",
+        "timeoutHint": "{{secs}} 秒内未操作将自动拒绝",
+        "allow": "允许",
+        "deny": "拒绝",
+        "waiting": "等待确认请求…"
       }
     }
   },

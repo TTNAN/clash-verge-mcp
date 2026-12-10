@@ -1,6 +1,7 @@
 import './assets/styles/index.scss'
 
 import { ResizeObserver } from '@juggle/resize-observer'
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { RouterProvider } from 'react-router'
@@ -10,6 +11,7 @@ import { MihomoWebSocket } from 'tauri-plugin-mihomo-api'
 import { BaseErrorBoundary } from './components/base'
 import { router } from './pages/_routers'
 import { preloadHomePageCards } from './pages/home'
+import McpConfirmPage from './pages/mcp-confirm'
 import { AppDataProvider } from './providers/app-data-provider'
 import { WindowProvider } from './providers/window'
 import { FALLBACK_LANGUAGE, initializeLanguage } from './services/i18n'
@@ -36,8 +38,24 @@ if (!container) {
 
 disableWebViewShortcuts()
 
+// The dedicated MCP confirmation window renders its standalone dialog
+// instead of the whole app shell.
+const isMcpConfirmWindow = getCurrentWebviewWindow().label === 'mcp-confirm'
+
 const initializeApp = (initialThemeMode: 'light' | 'dark') => {
   const root = createRoot(container)
+  if (isMcpConfirmWindow) {
+    root.render(
+      <React.StrictMode>
+        <ThemeModeProvider initialState={initialThemeMode}>
+          <BaseErrorBoundary>
+            <McpConfirmPage />
+          </BaseErrorBoundary>
+        </ThemeModeProvider>
+      </React.StrictMode>,
+    )
+    return
+  }
   root.render(
     <React.StrictMode>
       <ThemeModeProvider initialState={initialThemeMode}>

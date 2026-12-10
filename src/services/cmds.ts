@@ -20,6 +20,7 @@ import type {
 export type {
   McpStateView,
   McpAuditEntryView,
+  McpConfirmRequestView,
   RunningMode,
   RunStateView_Serialize as RunState,
   FailedOperation,
@@ -51,6 +52,7 @@ export async function setMcpOptions(
   requireHumanConfirmation: boolean,
   disabledToolGroups: string[],
   allowedHosts: string[],
+  allowSelfConfirm: boolean,
 ) {
   return commands.setMcpOptions(
     oauthEnabled,
@@ -59,7 +61,16 @@ export async function setMcpOptions(
     requireHumanConfirmation,
     disabledToolGroups,
     allowedHosts,
+    allowSelfConfirm,
   )
+}
+
+export async function getPendingMcpConfirmations() {
+  return commands.getPendingMcpConfirmations()
+}
+
+export async function respondMcpConfirmation(id: string, approved: boolean) {
+  return commands.respondMcpConfirmation(id, approved)
 }
 
 export async function regenerateMcpToken() {

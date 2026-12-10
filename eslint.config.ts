@@ -270,6 +270,12 @@ export default defineConfig([
     rules: ipcBoundaryRules({ allowEvents: true }),
   },
   {
+    // The mcp-confirm window mounts no layout, so no app event bus; this
+    // module is its only event surface.
+    files: ['src/services/mcp-confirm.ts'],
+    rules: ipcBoundaryRules({ allowEvents: true }),
+  },
+  {
     files: [
       'src/components/proxy/proxy-chain.tsx',
       'src/components/proxy/proxy-groups-chain.tsx',

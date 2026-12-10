@@ -318,6 +318,7 @@ fn mock_config(token: &str) -> McpConfig {
         read_only: false,
         disabled_tool_groups: Vec::new(),
         require_human_confirmation: false,
+        allow_self_confirm: true,
         elicitation_timeout_secs: 120,
         allowed_hosts: Vec::new(),
     }
@@ -2490,6 +2491,233 @@ async fn destructive_annotations_match_gating() {
         );
     }
 
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+// ---- Native human-confirmation dialog (HumanConfirmer) ----
+
+use clash_verge_mcp::{start_with_confirmer, ConfirmOutcome, HumanConfirmRequest, HumanConfirmer};
+
+#[derive(Default)]
+struct MockConfirmer {
+    outcome: std::sync::Mutex<Option<ConfirmOutcome>>,
+    seen: std::sync::Mutex<Vec<HumanConfirmRequest>>,
+    cancelled: std::sync::Mutex<Vec<String>>,
+    /// When set, confirm() blocks until this flag is released (queue tests).
+    gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    delay: std::time::Duration,
+}
+
+#[async_trait::async_trait]
+impl HumanConfirmer for MockConfirmer {
+    async fn confirm(&self, request: HumanConfirmRequest) -> ConfirmOutcome {
+        let id = request.id.clone();
+        self.seen.lock().expect("seen").push(request);
+        if self.gate.load(std::sync::atomic::Ordering::SeqCst) {
+            while self.gate.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+        if self.delay > std::time::Duration::ZERO {
+            tokio::time::sleep(self.delay).await;
+        }
+        let _ = id;
+        self.outcome.lock().expect("outcome").unwrap_or(ConfirmOutcome::Allowed)
+    }
+    fn cancel(&self, id: &str) {
+        self.cancelled.lock().expect("cancelled").push(id.to_string());
+    }
+}
+
+async fn mcp_client(addr: std::net::SocketAddr) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+    use rmcp::{
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+    let config = StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    ().serve(transport).await.expect("mcp handshake")
+}
+
+#[tokio::test]
+async fn native_dialog_allow_executes() {
+    use rmcp::model::CallToolRequestParams;
+    let core = Arc::new(MockCore::default());
+    let confirmer = Arc::new(MockConfirmer {
+        outcome: std::sync::Mutex::new(Some(ConfirmOutcome::Allowed)),
+        ..Default::default()
+    });
+    let server = start_with_confirmer(core.clone(), None, mock_config("secret"), None, Some(confirmer.clone()))
+        .await
+        .expect("start");
+    let client = mcp_client(server.addr).await;
+
+    let result = client
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections");
+    assert_eq!(
+        result.is_error,
+        Some(false),
+        "allow should execute: {:?}",
+        result.content
+    );
+    assert_eq!(core.closed.lock().expect("closed").len(), 1);
+    let payload_text = result
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    let payload: Value = serde_json::from_str(&payload_text).expect("json payload");
+    assert_eq!(payload["confirmed"], "native", "channel recorded: {payload_text}");
+    {
+        let seen = confirmer.seen.lock().expect("seen");
+        assert_eq!(seen.len(), 1, "exactly one prompt");
+        assert_eq!(seen[0].tool, "close_all_connections");
+        assert_eq!(seen[0].caller, "static-token");
+        assert!(!seen[0].remote);
+        assert!(!seen[0].id.is_empty());
+        drop(seen);
+    }
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn native_dialog_deny_rejects_without_token() {
+    use rmcp::model::CallToolRequestParams;
+    let core = Arc::new(MockCore::default());
+    let confirmer = Arc::new(MockConfirmer {
+        outcome: std::sync::Mutex::new(Some(ConfirmOutcome::Denied)),
+        ..Default::default()
+    });
+    let server = start_with_confirmer(core.clone(), None, mock_config("secret"), None, Some(confirmer))
+        .await
+        .expect("start");
+    let client = mcp_client(server.addr).await;
+
+    let result = client
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections");
+    assert_eq!(result.is_error, Some(true), "deny must reject");
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("declined"), "expected decline reason: {text}");
+    assert!(
+        !text.contains("confirmation_required"),
+        "no token may be issued: {text}"
+    );
+    assert!(core.closed.lock().expect("closed").is_empty());
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn native_dialog_timeout_rejects_and_closes_prompt() {
+    use rmcp::model::CallToolRequestParams;
+    let core = Arc::new(MockCore::default());
+    let confirmer = Arc::new(MockConfirmer {
+        outcome: std::sync::Mutex::new(Some(ConfirmOutcome::Allowed)),
+        delay: std::time::Duration::from_secs(10),
+        ..Default::default()
+    });
+    let mut config = mock_config("secret");
+    config.elicitation_timeout_secs = 1;
+    let server = start_with_confirmer(core.clone(), None, config, None, Some(confirmer.clone()))
+        .await
+        .expect("start");
+    let client = mcp_client(server.addr).await;
+
+    let result = client
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections");
+    assert_eq!(result.is_error, Some(true), "timeout must reject");
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("no answer in time"), "expected timeout reason: {text}");
+    assert!(core.closed.lock().expect("closed").is_empty());
+    // The server-side timeout fired the drop guard: the prompt got cancelled.
+    let seen_id = confirmer.seen.lock().expect("seen")[0].id.clone();
+    assert!(
+        confirmer.cancelled.lock().expect("cancelled").contains(&seen_id),
+        "timeout must cancel the open prompt"
+    );
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn native_dialog_queue_overflow_rejected() {
+    use rmcp::model::CallToolRequestParams;
+    let core = Arc::new(MockCore::default());
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let confirmer = Arc::new(MockConfirmer {
+        outcome: std::sync::Mutex::new(Some(ConfirmOutcome::Allowed)),
+        gate: gate.clone(),
+        ..Default::default()
+    });
+    let server = start_with_confirmer(core.clone(), None, mock_config("secret"), None, Some(confirmer))
+        .await
+        .expect("start");
+    let client = Arc::new(mcp_client(server.addr).await);
+
+    // Fire 10 concurrent destructive calls; the queue cap is 8, so 2 must be
+    // rejected immediately and 8 eventually answered.
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let client = client.clone();
+        handles.push(tokio::spawn(async move {
+            client
+                .call_tool(CallToolRequestParams::new("close_all_connections"))
+                .await
+                .expect("call")
+        }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    gate.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut overflow = 0;
+    let mut allowed = 0;
+    for handle in handles {
+        let result = handle.await.expect("join");
+        let text = format!("{:?}", result.content);
+        if result.is_error == Some(true) && text.contains("waiting") {
+            overflow += 1;
+        } else if result.is_error == Some(false) {
+            allowed += 1;
+        }
+    }
+    assert_eq!(overflow, 2, "cap 8 with 10 concurrent: {overflow} overflow");
+    assert_eq!(allowed, 8, "the queued 8 execute after release");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn no_token_when_self_confirm_off_and_no_confirmer() {
+    use rmcp::model::CallToolRequestParams;
+    let core = Arc::new(MockCore::default());
+    let mut config = mock_config("secret");
+    config.allow_self_confirm = false;
+    let server = start(core.clone(), None, config, None).await.expect("start");
+    let client = mcp_client(server.addr).await;
+
+    let result = client
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections");
+    assert_eq!(
+        result.is_error,
+        Some(true),
+        "must refuse without any confirmation channel"
+    );
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("allow_self_confirm"), "reason names the switch: {text}");
+    assert!(
+        !text.contains("confirmation_required"),
+        "no token may be issued: {text}"
+    );
+    assert!(core.closed.lock().expect("closed").is_empty());
     client.cancel().await.expect("cancel");
     server.stop().await;
 }

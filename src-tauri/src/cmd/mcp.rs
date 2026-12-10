@@ -16,7 +16,7 @@ pub async fn set_mcp_config(enabled: bool, port: u16) -> CmdResult<crate::feat::
     crate::feat::mcp::apply_mcp_config(enabled, port).await.stringify_err()
 }
 
-/// Apply the oauth/confirmation/read-only switches plus tool-group, human-confirmation and tunnel settings; restarts the server when running.
+/// Apply the oauth/confirmation/read-only switches plus tool-group, human-confirmation, self-confirm and tunnel settings; restarts the server when running.
 #[tauri::command]
 #[specta::specta]
 pub async fn set_mcp_options(
@@ -26,6 +26,7 @@ pub async fn set_mcp_options(
     require_human_confirmation: bool,
     disabled_tool_groups: Vec<String>,
     allowed_hosts: Vec<String>,
+    allow_self_confirm: bool,
 ) -> CmdResult<crate::feat::mcp::McpStateView> {
     crate::feat::mcp::apply_mcp_options(
         oauth_enabled,
@@ -34,6 +35,7 @@ pub async fn set_mcp_options(
         require_human_confirmation,
         disabled_tool_groups,
         allowed_hosts,
+        allow_self_confirm,
     )
     .await
     .stringify_err()
@@ -59,4 +61,25 @@ pub async fn get_mcp_audit_tail(
     AsyncHandler::spawn_blocking(move || crate::feat::mcp::mcp_audit_tail(lines.unwrap_or(20) as usize, tool, outcome))
         .await
         .stringify_err()
+}
+
+/// Pending native confirmation prompts; pulled by the confirmation window on load.
+#[tauri::command]
+#[specta::specta]
+pub fn get_pending_mcp_confirmations() -> Vec<crate::feat::mcp::McpConfirmRequestView> {
+    crate::feat::mcp::pending_confirm_requests()
+}
+
+/// Answer a pending confirmation prompt. Only the dedicated confirmation window may call this; each id answers exactly once.
+#[tauri::command]
+#[specta::specta]
+pub fn respond_mcp_confirmation(window: tauri::WebviewWindow, id: String, approved: bool) -> CmdResult<()> {
+    if window.label() != "mcp-confirm" {
+        return Err("only the confirmation window may answer prompts".into());
+    }
+    if crate::feat::mcp::answer_pending(&id, approved) {
+        Ok(())
+    } else {
+        Err("unknown or already answered confirmation id".into())
+    }
 }
