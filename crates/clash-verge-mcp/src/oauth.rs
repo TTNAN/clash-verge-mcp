@@ -197,6 +197,52 @@ impl OAuthServer {
         }
     }
 
+    /// Snapshot of registered clients for the management tools: id, name,
+    /// redirect URIs, registration time and live token counts.
+    pub fn list_clients(&self) -> serde_json::Value {
+        let mut clients: Vec<serde_json::Value> = {
+            let store = self.store.lock().expect("oauth store lock");
+            store
+                .clients
+                .iter()
+                .map(|(id, c)| {
+                    let active_access = store.access_tokens.values().filter(|t| t.client_id == *id).count();
+                    let active_refresh = store.refresh_records.values().filter(|r| r.client_id == *id).count();
+                    serde_json::json!({
+                        "client_id": id,
+                        "client_name": c.client_name,
+                        "redirect_uris": c.redirect_uris,
+                        "issued_at": c.issued_at,
+                        "active_access_tokens": active_access,
+                        "active_refresh_tokens": active_refresh,
+                    })
+                })
+                .collect()
+        };
+        clients.sort_by(|a, b| {
+            a.get("issued_at")
+                .and_then(serde_json::Value::as_u64)
+                .cmp(&b.get("issued_at").and_then(serde_json::Value::as_u64))
+        });
+        serde_json::Value::Array(clients)
+    }
+
+    /// Revoke a client: drop its registration, pending auth codes and every
+    /// access/refresh token it was ever issued. Returns false when the
+    /// client id is unknown.
+    pub fn revoke_client(&self, client_id: &str) -> bool {
+        let mut store = self.store.lock().expect("oauth store lock");
+        if store.clients.remove(client_id).is_none() {
+            return false;
+        }
+        store.codes.retain(|_, c| c.client_id != client_id);
+        store.access_tokens.retain(|_, t| t.client_id != client_id);
+        store.refresh_records.retain(|_, r| r.client_id != client_id);
+        drop(store);
+        self.persist();
+        true
+    }
+
     fn clear_token_failures(&self) {
         let mut guard = self.token_failures.lock().unwrap_or_else(|e| e.into_inner());
         *guard = (0, 0);

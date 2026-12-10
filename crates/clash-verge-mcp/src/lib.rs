@@ -74,6 +74,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "diagnose_domain",
     "smart_select",
     "undo_last_change",
+    "get_server_status",
+    "list_oauth_clients",
+    "revoke_oauth_client",
     "confirm_action",
     "cancel_action",
 ];
@@ -272,6 +275,12 @@ pub async fn start(
         Some(path) => Some(AuditLog::new(path).with_context(|| format!("open audit log {}", path.display()))?),
         None => None,
     };
+    let mut oauth = oauth::OAuthServer::load(audit.map(|p| p.with_file_name("oauth.json")).as_deref())
+        .context("load OAuth state")?;
+    let static_token = Arc::<str>::from(config.token.as_str());
+    oauth.set_expected_token(Arc::clone(&static_token));
+    let oauth = Arc::new(oauth);
+
     let shared = server::SharedState {
         core,
         verge,
@@ -284,6 +293,9 @@ pub async fn start(
         read_only: config.read_only,
         disabled_tool_groups: config.disabled_tool_groups.clone(),
         undo: std::sync::Mutex::new(None),
+        oauth: config.oauth_enabled.then(|| Arc::clone(&oauth)),
+        started_at: std::time::Instant::now(),
+        sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
     let shared = Arc::new(shared);
 
@@ -294,12 +306,6 @@ pub async fn start(
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default().with_cancellation_token(shutdown.child_token()),
     );
-
-    let mut oauth = oauth::OAuthServer::load(audit.map(|p| p.with_file_name("oauth.json")).as_deref())
-        .context("load OAuth state")?;
-    let static_token = Arc::<str>::from(config.token.as_str());
-    oauth.set_expected_token(Arc::clone(&static_token));
-    let oauth = Arc::new(oauth);
 
     let auth_state = auth::AuthState {
         token: static_token,

@@ -168,8 +168,10 @@ impl VergeApi for MockVerge {
         Ok(json!({
             "current": *self.current.lock().expect("verge lock"),
             "items": [
-                { "uid": "sub-a", "name": "Airport A", "type": "remote" },
-                { "uid": "sub-b", "name": "Airport B", "type": "remote" },
+                { "uid": "sub-a", "name": "Airport A", "type": "remote",
+                  "extra": { "upload": 100, "download": 300, "total": 1000, "expire": 2000000000 } },
+                { "uid": "sub-b", "name": "Airport B", "type": "remote",
+                  "extra": { "upload": 60, "download": 40, "total": 100, "expire": 1000000000 } },
             ],
         }))
     }
@@ -1574,7 +1576,7 @@ async fn tools_carry_annotation_hints() {
     let client = ().serve(transport).await.expect("mcp handshake");
 
     let tools = client.list_all_tools().await.expect("list tools");
-    assert_eq!(tools.len(), 47, "every registered tool is listed");
+    assert_eq!(tools.len(), 50, "every registered tool is listed");
 
     let hint = |name: &str| {
         tools
@@ -1912,6 +1914,195 @@ async fn disabled_tool_groups_reject_mapped_tools() {
         .await
         .expect("get_version");
     assert_eq!(allowed.is_error, Some(false), "query tool must stay available");
+
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn list_profiles_enriches_subscription_info() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let server = start(
+        Arc::new(MockCore::default()),
+        Some(Arc::new(MockVerge {
+            current: Mutex::new("sub-a".to_string()),
+            modes: Mutex::new(Vec::new()),
+            core_mode: None,
+            log_level: Mutex::new("info".to_string()),
+            system_proxy: Mutex::new(false),
+            tun_mode: Mutex::new(false),
+            mixed_port: Mutex::new(7897),
+            profiles_store: Mutex::new(Vec::new()),
+            custom_rules: Mutex::new(Vec::new()),
+        })),
+        mock_config("secret"),
+        None,
+    )
+    .await
+    .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let profiles = client
+        .call_tool(CallToolRequestParams::new("list_profiles"))
+        .await
+        .expect("list_profiles");
+    let text = profiles
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    // sub-a: 400/1000 used, 600 remaining, expires 2033.
+    assert!(text.contains("\"used_bytes\":400"), "missing used_bytes: {text}");
+    assert!(text.contains("\"remaining_bytes\":600"), "missing remaining: {text}");
+    assert!(text.contains("\"used_percent\":40"), "missing percent: {text}");
+    // sub-b is fully used and long expired.
+    assert!(text.contains("\"expired\":true"), "missing expired flag: {text}");
+    assert!(
+        text.contains("\"low_traffic\":true"),
+        "missing low_traffic flag: {text}"
+    );
+
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn get_server_status_reports_health_and_sessions() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let server = start(Arc::new(MockCore::default()), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let status = client
+        .call_tool(CallToolRequestParams::new("get_server_status"))
+        .await
+        .expect("get_server_status");
+    assert_eq!(status.is_error, Some(false), "status failed: {:?}", status.content);
+    let payload_text = status
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    let payload: Value = serde_json::from_str(&payload_text).expect("json payload");
+    assert_eq!(
+        payload["core_reachable"],
+        json!(true),
+        "core should be reachable: {payload_text}"
+    );
+    assert_eq!(
+        payload["active_sessions_15min"],
+        json!(1),
+        "own session should count: {payload_text}"
+    );
+    assert!(payload["uptime_secs"].is_number(), "missing uptime: {payload_text}");
+
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn oauth_client_management_lists_and_revokes() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    // Register a client directly against the OAuth endpoints, then manage it
+    // through the MCP tools.
+    let server = start(Arc::new(MockCore::default()), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let http = reqwest::Client::new();
+    let registered = http
+        .post(format!("http://{}/oauth/register", server.addr))
+        .json(&json!({
+            "client_name": "test-client",
+            "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_consent"]
+        }))
+        .send()
+        .await
+        .expect("register");
+    assert!(
+        registered.status().is_success(),
+        "register failed: {}",
+        registered.status()
+    );
+    let body: Value = registered.json().await.expect("register json");
+    let client_id = body
+        .get("client_id")
+        .and_then(Value::as_str)
+        .expect("client_id")
+        .to_string();
+
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let listed = client
+        .call_tool(CallToolRequestParams::new("list_oauth_clients"))
+        .await
+        .expect("list_oauth_clients");
+    let text = format!("{:?}", listed.content);
+    assert!(text.contains("test-client"), "registered client missing: {text}");
+
+    // Revoke is confirm-gated: first call returns a token, second executes.
+    let pending = client
+        .call_tool(
+            CallToolRequestParams::new("revoke_oauth_client")
+                .with_arguments(json!({ "client_id": client_id }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("revoke request");
+    let payload_text = pending
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    let payload: Value = serde_json::from_str(&payload_text).expect("json payload");
+    assert_eq!(
+        payload["confirmation_required"],
+        json!(true),
+        "expected gate: {payload_text}"
+    );
+    let token = payload["token"].as_str().expect("token in payload").to_string();
+
+    let executed = client
+        .call_tool(
+            CallToolRequestParams::new("confirm_action")
+                .with_arguments(json!({ "token": token }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("confirm_action");
+    assert_eq!(executed.is_error, Some(false), "revoke failed: {:?}", executed.content);
+
+    let after = client
+        .call_tool(CallToolRequestParams::new("list_oauth_clients"))
+        .await
+        .expect("list after revoke");
+    let text = format!("{:?}", after.content);
+    assert!(!text.contains("test-client"), "client should be gone: {text}");
 
     client.cancel().await.expect("cancel");
     server.stop().await;
