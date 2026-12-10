@@ -22,7 +22,29 @@ use rmcp::{
 };
 use serde_json::json;
 
-use crate::{AuditLog, ConfirmationStore, CoreApi, PendingAction, VergeApi};
+use crate::{AuditLog, ConfirmationStore, CoreApi, PendingAction, TakeOutcome, VergeApi};
+
+tokio::task_local! {
+    /// Per-request caller context, set by `call_tool` from the HTTP request
+    /// the MCP message arrived on and read by the audit + confirmation code.
+    /// Task-local (like rmcp's own ORIGINATING_REQUEST), so it does not
+    /// cross `tokio::spawn`.
+    static REQUEST_CONTEXT: RequestContextInfo
+}
+
+/// Who is calling and on which MCP session, for audit attribution and for
+/// binding confirmation tokens to the session that minted them.
+#[derive(Clone, Debug, Default)]
+struct RequestContextInfo {
+    /// `static-token` or `oauth:<client_id>`, from the auth middleware.
+    caller: Option<String>,
+    /// The `mcp-session-id` header, when the client runs a session.
+    session_id: Option<String>,
+}
+
+fn current_request_context() -> RequestContextInfo {
+    REQUEST_CONTEXT.try_with(Clone::clone).unwrap_or_default()
+}
 
 const VALID_MODES: [&str; 3] = ["rule", "global", "direct"];
 
@@ -280,7 +302,15 @@ impl SharedState {
             // leak credentials into the log.
             let args = redact_url_text(args);
             let detail = detail.map(redact_url_text);
-            log.record(tool, &args, outcome, detail.as_deref());
+            let ctx = current_request_context();
+            log.record(
+                tool,
+                &args,
+                outcome,
+                detail.as_deref(),
+                ctx.caller.as_deref(),
+                ctx.session_id.as_deref(),
+            );
         }
     }
 
@@ -927,10 +957,11 @@ impl ClashVergeMcp {
                 }
             };
         }
-        let token = self
-            .state
-            .confirmations
-            .register(action.clone(), self.state.confirmation_ttl);
+        let token = self.state.confirmations.register(
+            action.clone(),
+            self.state.confirmation_ttl,
+            current_request_context().session_id,
+        );
         ok(json!({
             "confirmation_required": true,
             "action": action.describe(),
@@ -959,7 +990,15 @@ impl ClashVergeMcp {
         }
     }
 
-    #[tool(description = "Get the Mihomo (Clash.Meta) core version and build info")]
+    #[tool(
+        description = "Get the Mihomo (Clash.Meta) core version and build info",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_version(&self) -> Result<CallToolResult, McpError> {
         let core = Arc::clone(&self.state.core);
         self.read("get_version", "{}", async move { core.version().await })
@@ -967,7 +1006,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "List all proxies and proxy groups with their types, current selections and last delay results"
+        description = "List all proxies and proxy groups with their types, current selections and last delay results",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_proxies(&self) -> Result<CallToolResult, McpError> {
         let core = Arc::clone(&self.state.core);
@@ -975,7 +1020,15 @@ impl ClashVergeMcp {
             .await
     }
 
-    #[tool(description = "Get the current outbound mode of the core: rule, global or direct")]
+    #[tool(
+        description = "Get the current outbound mode of the core: rule, global or direct",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_mode(&self) -> Result<CallToolResult, McpError> {
         let core = Arc::clone(&self.state.core);
         let value = self
@@ -993,7 +1046,15 @@ impl ClashVergeMcp {
         ok(json!({ "mode": mode }))
     }
 
-    #[tool(description = "Get the full base config of the core (ports, mode, tun, dns, log level, ...)")]
+    #[tool(
+        description = "Get the full base config of the core (ports, mode, tun, dns, log level, ...)",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_base_config(&self) -> Result<CallToolResult, McpError> {
         let core = Arc::clone(&self.state.core);
         self.read("get_base_config", "{}", async move { core.base_config().await })
@@ -1001,7 +1062,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Switch the outbound mode (rule | global | direct). Syncs the core, the persisted clash config and the GUI; rolled back everywhere if the core fails to stay healthy."
+        description = "Switch the outbound mode (rule | global | direct). Syncs the core, the persisted clash config and the GUI; rolled back everywhere if the core fails to stay healthy.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn switch_mode(&self, Parameters(req): Parameters<SwitchModeRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "mode": req.mode }).to_string();
@@ -1029,34 +1096,74 @@ impl ClashVergeMcp {
         }
     }
 
-    #[tool(description = "List live connections through the core: chains, rules that matched, traffic per connection")]
+    #[tool(
+        description = "List live connections through the core: chains, rules that matched, traffic per connection",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_connections(&self) -> Result<CallToolResult, McpError> {
         let core = Arc::clone(&self.state.core);
         self.read("get_connections", "{}", async move { core.connections().await })
             .await
     }
 
-    #[tool(description = "List all active proxy rules in order (first match wins)")]
+    #[tool(
+        description = "List all active proxy rules in order (first match wins)",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_rules(&self) -> Result<CallToolResult, McpError> {
         let core = Arc::clone(&self.state.core);
         self.read("get_rules", "{}", async move { core.rules().await }).await
     }
 
-    #[tool(description = "List rule providers with their vehicle types and rule counts")]
+    #[tool(
+        description = "List rule providers with their vehicle types and rule counts",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_rule_providers(&self) -> Result<CallToolResult, McpError> {
         let core = Arc::clone(&self.state.core);
         self.read("get_rule_providers", "{}", async move { core.rule_providers().await })
             .await
     }
 
-    #[tool(description = "List proxy providers with their nodes and health-check status")]
+    #[tool(
+        description = "List proxy providers with their nodes and health-check status",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_proxy_providers(&self) -> Result<CallToolResult, McpError> {
         let core = Arc::clone(&self.state.core);
         self.read("get_proxy_providers", "{}", async move { core.proxy_providers().await })
             .await
     }
 
-    #[tool(description = "Latency-test every node in a proxy group and return per-node delays in milliseconds")]
+    #[tool(
+        description = "Latency-test every node in a proxy group and return per-node delays in milliseconds",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn test_group_delay(
         &self,
         Parameters(req): Parameters<DelayGroupRequest>,
@@ -1084,7 +1191,15 @@ impl ClashVergeMcp {
         .await
     }
 
-    #[tool(description = "Select a node inside a proxy group (the same action as clicking a node in the GUI)")]
+    #[tool(
+        description = "Select a node inside a proxy group (the same action as clicking a node in the GUI)",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn select_node(&self, Parameters(req): Parameters<SelectNodeRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "group": req.group, "node": req.node }).to_string();
         if let Some(rejection) = self.read_only_rejection("select_node", &args) {
@@ -1109,7 +1224,15 @@ impl ClashVergeMcp {
         }
     }
 
-    #[tool(description = "Re-pull a proxy provider's node list from its subscription URL")]
+    #[tool(
+        description = "Re-pull a proxy provider's node list from its subscription URL",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn update_proxy_provider(
         &self,
         Parameters(req): Parameters<ProviderRequest>,
@@ -1137,7 +1260,15 @@ impl ClashVergeMcp {
         }
     }
 
-    #[tool(description = "Trigger a health check on a proxy provider's nodes")]
+    #[tool(
+        description = "Trigger a health check on a proxy provider's nodes",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn healthcheck_proxy_provider(
         &self,
         Parameters(req): Parameters<ProviderRequest>,
@@ -1165,7 +1296,15 @@ impl ClashVergeMcp {
         }
     }
 
-    #[tool(description = "Re-pull a rule provider from its URL")]
+    #[tool(
+        description = "Re-pull a rule provider from its URL",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn update_rule_provider(
         &self,
         Parameters(req): Parameters<ProviderRequest>,
@@ -1193,7 +1332,15 @@ impl ClashVergeMcp {
         }
     }
 
-    #[tool(description = "Update the geo IP/site databases")]
+    #[tool(
+        description = "Update the geo IP/site databases",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn update_geo(&self) -> Result<CallToolResult, McpError> {
         if let Some(rejection) = self.read_only_rejection("update_geo", "{}") {
             return rejection;
@@ -1211,7 +1358,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "DESTRUCTIVE: close every live connection through the core. Does not execute immediately — returns a single-use confirmation token; call confirm_action with that token to execute."
+        description = "DESTRUCTIVE: close every live connection through the core. Does not execute immediately — returns a single-use confirmation token; call confirm_action with that token to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn close_all_connections(&self) -> Result<CallToolResult, McpError> {
         self.gated("close_all_connections", "{}", PendingAction::CloseAllConnections)
@@ -1219,7 +1372,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "DESTRUCTIVE: close one live connection by id. Does not execute immediately — returns a single-use confirmation token; call confirm_action with that token to execute."
+        description = "DESTRUCTIVE: close one live connection by id. Does not execute immediately — returns a single-use confirmation token; call confirm_action with that token to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn close_connection(
         &self,
@@ -1236,28 +1395,52 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "DISRUPTIVE: flush the fake-ip cache; active connections re-resolve DNS. Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "DISRUPTIVE: flush the fake-ip cache; active connections re-resolve DNS. Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn flush_fakeip_cache(&self) -> Result<CallToolResult, McpError> {
         self.gated("flush_fakeip_cache", "{}", PendingAction::FlushFakeip).await
     }
 
     #[tool(
-        description = "DISRUPTIVE: flush the DNS cache. Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "DISRUPTIVE: flush the DNS cache. Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn flush_dns_cache(&self) -> Result<CallToolResult, McpError> {
         self.gated("flush_dns_cache", "{}", PendingAction::FlushDns).await
     }
 
     #[tool(
-        description = "DESTRUCTIVE: restart the core, dropping every connection. Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "DESTRUCTIVE: restart the core, dropping every connection. Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn restart_core(&self) -> Result<CallToolResult, McpError> {
         self.gated("restart_core", "{}", PendingAction::RestartCore).await
     }
 
     #[tool(
-        description = "List Clash Verge profiles (subscriptions) with their uids, names, update times and which one is active"
+        description = "List Clash Verge profiles (subscriptions) with their uids, names, update times and which one is active",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_profiles(&self) -> Result<CallToolResult, McpError> {
         let Some(verge) = self.state.verge.clone() else {
@@ -1278,7 +1461,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Read the Clash Verge application settings: ports, system proxy and TUN toggles, autostart, theme, etc."
+        description = "Read the Clash Verge application settings: ports, system proxy and TUN toggles, autostart, theme, etc.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_verge_config(&self) -> Result<CallToolResult, McpError> {
         let Some(verge) = self.state.verge.clone() else {
@@ -1289,7 +1478,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Read the fully rendered running config as YAML text. Credentials (passwords, UUIDs, subscription tokens) are masked by default; pass include_secrets=true only for debugging."
+        description = "Read the fully rendered running config as YAML text. Credentials (passwords, UUIDs, subscription tokens) are masked by default; pass include_secrets=true only for debugging.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_runtime_yaml(
         &self,
@@ -1329,7 +1524,15 @@ impl ClashVergeMcp {
         }
     }
 
-    #[tool(description = "Read recent core log lines captured by the app (for diagnosing core errors)")]
+    #[tool(
+        description = "Read recent core log lines captured by the app (for diagnosing core errors)",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_runtime_logs(&self) -> Result<CallToolResult, McpError> {
         let Some(verge) = self.state.verge.clone() else {
             return err("app-level tools are not available in this build");
@@ -1339,7 +1542,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Read the raw YAML content of a stored profile by uid. Credentials (passwords, UUIDs, subscription tokens) are masked by default; pass include_secrets=true only for debugging."
+        description = "Read the raw YAML content of a stored profile by uid. Credentials (passwords, UUIDs, subscription tokens) are masked by default; pass include_secrets=true only for debugging.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_profile_content(
         &self,
@@ -1379,7 +1588,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Re-fetch a subscription profile from its URL by uid (updates the stored copy; re-renders if active). Network operation; returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Re-fetch a subscription profile from its URL by uid (updates the stored copy; re-renders if active). Network operation; returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn refresh_profile(
         &self,
@@ -1399,7 +1614,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Capture the current mode and every selector group's chosen node as a named scene for one-call restore later."
+        description = "Capture the current mode and every selector group's chosen node as a named scene for one-call restore later.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn save_scene(&self, Parameters(req): Parameters<SaveSceneRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name, "description": req.description }).to_string();
@@ -1465,7 +1686,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Sample live core traffic for a few seconds over the websocket and return average/peak up/down rates in bytes per second."
+        description = "Sample live core traffic for a few seconds over the websocket and return average/peak up/down rates in bytes per second.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn sample_traffic(
         &self,
@@ -1480,7 +1707,15 @@ impl ClashVergeMcp {
         .await
     }
 
-    #[tool(description = "List saved scenes with their mode and per-group selections.")]
+    #[tool(
+        description = "List saved scenes with their mode and per-group selections.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn list_scenes(&self) -> Result<CallToolResult, McpError> {
         let Some(store) = &self.state.scenes else {
             return err("scene tools are not available in this build");
@@ -1498,7 +1733,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Delete a saved scene by name. This only removes the preset; it does not touch the running core."
+        description = "Delete a saved scene by name. This only removes the preset; it does not touch the running core.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn delete_scene(&self, Parameters(req): Parameters<SceneNameRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
@@ -1527,7 +1768,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Apply a saved scene atomically: validates every stored group/node first, then sets its mode and re-selects its nodes; rolls back on any failure. Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Apply a saved scene atomically: validates every stored group/node first, then sets its mode and re-selects its nodes; rolls back on any failure. Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn apply_scene(&self, Parameters(req): Parameters<SceneNameRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
@@ -1555,7 +1802,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Switch the active Clash Verge profile by uid (re-renders config and reloads the core). Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Switch the active Clash Verge profile by uid (re-renders config and reloads the core). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn switch_profile(
         &self,
@@ -1574,7 +1827,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Set the core log level (silent | error | warning | info | debug). Patches the running core and persists to the clash config, so it survives restarts."
+        description = "Set the core log level (silent | error | warning | info | debug). Patches the running core and persists to the clash config, so it survives restarts.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn set_log_level(&self, Parameters(req): Parameters<SetLogLevelRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "level": req.level }).to_string();
@@ -1606,7 +1865,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Enable or disable the OS system proxy (same as the GUI toggle; persisted in app settings). Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Enable or disable the OS system proxy (same as the GUI toggle; persisted in app settings). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn set_system_proxy(&self, Parameters(req): Parameters<ToggleRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "enabled": req.enabled }).to_string();
@@ -1618,7 +1883,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Enable or disable TUN mode (same as the GUI toggle; needs the background service / admin rights). Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Enable or disable TUN mode (same as the GUI toggle; needs the background service / admin rights). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn set_tun_mode(&self, Parameters(req): Parameters<ToggleRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "enabled": req.enabled }).to_string();
@@ -1630,7 +1901,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Change the mixed (HTTP+SOCKS) proxy port; persisted in app settings and applied to the core. Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Change the mixed (HTTP+SOCKS) proxy port; persisted in app settings and applied to the core. Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn set_mixed_port(
         &self,
@@ -1650,7 +1927,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Import a subscription profile from a URL (same as the GUI import: downloads, validates and registers it). Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Import a subscription profile from a URL (same as the GUI import: downloads, validates and registers it). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn import_profile(
         &self,
@@ -1686,7 +1969,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Create a local profile from inline YAML content (same as the GUI 'new local profile'). Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Create a local profile from inline YAML content (same as the GUI 'new local profile'). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn create_profile(
         &self,
@@ -1714,7 +2003,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Delete a profile by uid (same as the GUI delete; removes the stored file). Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Delete a profile by uid (same as the GUI delete; removes the stored file). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn delete_profile(
         &self,
@@ -1732,7 +2027,15 @@ impl ClashVergeMcp {
         self.gated("delete_profile", &args, action).await
     }
 
-    #[tool(description = "List custom rules from the global Merge profile (prepend-rules and append-rules).")]
+    #[tool(
+        description = "List custom rules from the global Merge profile (prepend-rules and append-rules).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn list_custom_rules(&self) -> Result<CallToolResult, McpError> {
         let Some(verge) = self.state.verge.clone() else {
             return err("app-level tools are not available in this build");
@@ -1751,7 +2054,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Add a custom rule via the global Merge profile (validated, applied to the running core, rolled back on failure). Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Add a custom rule via the global Merge profile (validated, applied to the running core, rolled back on failure). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn add_custom_rule(
         &self,
@@ -1781,7 +2090,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Delete a custom rule from the global Merge profile by its exact rule line (applied to the running core, rolled back on failure). Returns a single-use confirmation token; call confirm_action with it to execute."
+        description = "Delete a custom rule from the global Merge profile by its exact rule line (applied to the running core, rolled back on failure). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn delete_custom_rule(
         &self,
@@ -1802,7 +2117,13 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Execute a destructive action previously registered by a destructive tool, using its single-use confirmation token."
+        description = "Execute a destructive action previously registered by a destructive tool, using its single-use confirmation token.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn confirm_action(&self, Parameters(req): Parameters<ConfirmRequest>) -> Result<CallToolResult, McpError> {
         // Defense in depth: confirmation tokens are only minted by gated()
@@ -1811,14 +2132,31 @@ impl ClashVergeMcp {
         if let Some(rejection) = self.read_only_rejection("confirm_action", "{token:...}") {
             return rejection;
         }
-        let Some(action) = self.state.confirmations.take(req.token.trim()) else {
-            self.state.audit(
-                "confirm_action",
-                "{token:…}",
-                "rejected",
-                Some("unknown, used or expired token"),
-            );
-            return err("unknown, already used or expired confirmation token");
+        let session = current_request_context().session_id;
+        let action = match self
+            .state
+            .confirmations
+            .take_for_session(req.token.trim(), session.as_deref())
+        {
+            TakeOutcome::Taken(action) => action,
+            TakeOutcome::WrongSession => {
+                self.state.audit(
+                    "confirm_action",
+                    "{token:…}",
+                    "rejected",
+                    Some("confirmation token belongs to a different session"),
+                );
+                return err("this confirmation token belongs to a different session");
+            }
+            TakeOutcome::Missing => {
+                self.state.audit(
+                    "confirm_action",
+                    "{token:…}",
+                    "rejected",
+                    Some("unknown, used or expired token"),
+                );
+                return err("unknown, already used or expired confirmation token");
+            }
         };
         let description = action.describe();
         match execute_action(&self.state, &action).await {
@@ -1834,17 +2172,39 @@ impl ClashVergeMcp {
         }
     }
 
-    #[tool(description = "Cancel a pending destructive action, invalidating its confirmation token.")]
+    #[tool(
+        description = "Cancel a pending destructive action, invalidating its confirmation token.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn cancel_action(&self, Parameters(req): Parameters<ConfirmRequest>) -> Result<CallToolResult, McpError> {
         if let Some(rejection) = self.read_only_rejection("cancel_action", "{token:...}") {
             return rejection;
         }
-        match self.state.confirmations.take(req.token.trim()) {
-            Some(action) => {
+        let session = current_request_context().session_id;
+        match self
+            .state
+            .confirmations
+            .take_for_session(req.token.trim(), session.as_deref())
+        {
+            TakeOutcome::Taken(action) => {
                 self.state.audit("cancel_action", &action.describe(), "ok", None);
                 ok(json!({ "ok": true, "cancelled": action.describe() }))
             }
-            None => {
+            TakeOutcome::WrongSession => {
+                self.state.audit(
+                    "cancel_action",
+                    "{token:…}",
+                    "rejected",
+                    Some("confirmation token belongs to a different session"),
+                );
+                err("this confirmation token belongs to a different session")
+            }
+            TakeOutcome::Missing => {
                 self.state.audit(
                     "cancel_action",
                     "{token:…}",
@@ -1877,6 +2237,36 @@ impl ServerHandler for ClashVergeMcp {
                  health-checked and rolled back on failure. Every call is recorded in the audit log."
                 .to_string(),
         )
+    }
+
+    /// Dispatch every tool call with the caller's identity and MCP session
+    /// installed as task-local context: the audit log attributes each entry
+    /// to its caller, and confirmation tokens stay bound to the session that
+    /// minted them. Overrides the `#[tool_handler]`-generated dispatch, which
+    /// is reused unchanged underneath.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let info = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .map(|parts| {
+                let caller = parts
+                    .extensions
+                    .get::<crate::auth::CallerIdentity>()
+                    .map(|identity| identity.0.clone());
+                let session_id = parts
+                    .headers
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                RequestContextInfo { caller, session_id }
+            })
+            .unwrap_or_default();
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        REQUEST_CONTEXT.scope(info, self.tool_router.call(tcc)).await
     }
 
     async fn list_resources(

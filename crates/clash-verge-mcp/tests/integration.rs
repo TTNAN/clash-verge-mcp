@@ -1434,3 +1434,260 @@ async fn read_only_rejects_every_write_tool() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn mcp_rejects_foreign_origin() {
+    let server = start(Arc::new(MockCore::default()), None, mock_config("good-token"), None)
+        .await
+        .expect("start");
+    let url = format!("http://{}/mcp", server.addr);
+    let client = reqwest::Client::new();
+
+    // A browser-grade cross-site POST is refused before auth (DNS rebinding).
+    let foreign = client
+        .post(&url)
+        .bearer_auth("good-token")
+        .header("origin", "https://evil.example.com")
+        .header("host", format!("{}", server.addr))
+        .send()
+        .await
+        .expect("foreign origin");
+    assert_eq!(foreign.status(), 403);
+
+    // Loopback origins and no origin at all still reach the bearer check.
+    let loopback = client
+        .post(&url)
+        .bearer_auth("good-token")
+        .header("origin", format!("http://{}", server.addr))
+        .send()
+        .await
+        .expect("loopback origin");
+    assert_ne!(loopback.status(), 403);
+    let no_origin = client
+        .post(&url)
+        .bearer_auth("good-token")
+        .send()
+        .await
+        .expect("no origin");
+    assert_ne!(no_origin.status(), 403);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn consent_origin_accepts_tunnel_and_rejects_foreign() {
+    let server = start(Arc::new(MockCore::default()), None, mock_config("static-token"), None)
+        .await
+        .expect("start");
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+
+    let form: [(&str, &str); 8] = [
+        ("client_id", "unknown"),
+        ("redirect_uri", "http://localhost:8765/callback"),
+        ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"),
+        ("state", "xyz"),
+        ("decision", "approve"),
+        ("csrf", "bogus"),
+        ("token", "static-token"),
+        ("scope", ""),
+    ];
+
+    // Foreign origin: rejected as cross-origin no matter the Host headers.
+    let foreign = client
+        .post(format!("{base}/oauth/authorize"))
+        .header("origin", "https://evil.example.com")
+        .header("host", "abc.trycloudflare.com")
+        .header("x-forwarded-proto", "https")
+        .form(&form)
+        .send()
+        .await
+        .expect("foreign origin");
+    let body = foreign.text().await.expect("body");
+    assert!(
+        body.contains("cross-origin consent is not allowed"),
+        "foreign origin must fail: {body}"
+    );
+
+    // Tunnel origin matching Host + X-Forwarded-Proto passes the origin gate
+    // (and only then hits the CSRF check, proving the gate accepted it).
+    let tunnel = client
+        .post(format!("{base}/oauth/authorize"))
+        .header("origin", "https://abc.trycloudflare.com")
+        .header("host", "abc.trycloudflare.com")
+        .header("x-forwarded-proto", "https")
+        .form(&form)
+        .send()
+        .await
+        .expect("tunnel origin");
+    let body = tunnel.text().await.expect("body");
+    assert!(
+        body.contains("invalid or expired csrf token"),
+        "tunnel origin must pass the origin gate: {body}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn tools_carry_annotation_hints() {
+    use rmcp::{
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let server = start(Arc::new(MockCore::default()), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let tools = client.list_all_tools().await.expect("list tools");
+    assert_eq!(tools.len(), 44, "every registered tool is listed");
+
+    let hint = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t.name == name)
+            .expect("tool must be listed")
+            .annotations
+            .clone()
+            .expect("tool must carry annotations")
+    };
+    let get_version = hint("get_version");
+    assert_eq!(get_version.read_only_hint, Some(true));
+    assert_eq!(get_version.destructive_hint, Some(false));
+    let confirm = hint("confirm_action");
+    assert_eq!(confirm.read_only_hint, Some(false));
+    assert_eq!(confirm.destructive_hint, Some(true));
+    assert_eq!(confirm.idempotent_hint, Some(false));
+    let close_all = hint("close_all_connections");
+    assert_eq!(close_all.destructive_hint, Some(true));
+    let import = hint("import_profile");
+    assert_eq!(import.open_world_hint, Some(true));
+    assert_eq!(import.idempotent_hint, Some(false));
+    let select_node = hint("select_node");
+    assert_eq!(select_node.destructive_hint, Some(false));
+    assert_eq!(select_node.idempotent_hint, Some(true));
+
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn confirmation_token_stays_on_its_session() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let core = Arc::new(MockCore::default());
+    let server = start(core.clone(), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let uri = format!("http://{}/mcp", server.addr);
+    let connect = || async {
+        let config = StreamableHttpClientTransportConfig::with_uri(uri.clone()).auth_header("secret");
+        let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+        ().serve(transport).await.expect("mcp handshake")
+    };
+    let client_a = connect().await;
+    let client_b = connect().await;
+
+    // Session A registers a pending destructive action.
+    let pending = client_a
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections");
+    let payload_text = pending
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("text content");
+    let payload: Value = serde_json::from_str(&payload_text).expect("json payload");
+    let token = payload["token"].as_str().expect("token in payload").to_string();
+
+    // Session B knows the token but cannot spend it, and the probe does not
+    // consume it.
+    let stolen = client_b
+        .call_tool(
+            CallToolRequestParams::new("confirm_action")
+                .with_arguments(json!({ "token": token }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("confirm from B");
+    assert_eq!(stolen.is_error, Some(true));
+    assert!(
+        format!("{:?}", stolen.content).contains("different session"),
+        "session B must be refused: {:?}",
+        stolen.content
+    );
+    assert!(core.closed.lock().expect("closed").is_empty(), "nothing executed");
+
+    // Session A still can, exactly once.
+    let confirmed = client_a
+        .call_tool(
+            CallToolRequestParams::new("confirm_action")
+                .with_arguments(json!({ "token": token }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("confirm from A");
+    assert_eq!(confirmed.is_error, Some(false));
+    assert_eq!(core.closed.lock().expect("closed").len(), 1, "executed once");
+
+    client_a.cancel().await.expect("cancel a");
+    client_b.cancel().await.expect("cancel b");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn audit_log_records_caller_and_session() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let audit_dir = std::env::temp_dir().join(format!("mcp-audit-caller-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&audit_dir).expect("mkdir");
+    let audit_path = audit_dir.join("audit.jsonl");
+
+    let server = start(
+        Arc::new(MockCore::default()),
+        None,
+        mock_config("secret"),
+        Some(&audit_path),
+    )
+    .await
+    .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let version = client
+        .call_tool(CallToolRequestParams::new("get_version"))
+        .await
+        .expect("get_version");
+    assert_eq!(version.is_error, Some(false));
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+
+    let raw = std::fs::read_to_string(&audit_path).expect("audit log");
+    let line = raw.lines().next().expect("at least one entry");
+    let entry: Value = serde_json::from_str(line).expect("json entry");
+    assert_eq!(entry["tool"], "get_version");
+    assert_eq!(entry["caller"], "static-token", "caller attributed: {line}");
+    assert!(
+        entry["session"].as_str().is_some_and(|s| !s.is_empty()),
+        "session recorded: {line}"
+    );
+    std::fs::remove_dir_all(&audit_dir).ok();
+}

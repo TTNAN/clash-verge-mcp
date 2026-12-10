@@ -224,6 +224,17 @@ impl OAuthServer {
     }
 
     /// True when `token` is a live OAuth-issued access token.
+    /// The OAuth client a live access token was issued to, for audit
+    /// attribution. Returns None for unknown or expired tokens.
+    pub fn access_token_client(&self, token: &str) -> Option<String> {
+        let store = self.store.lock().ok()?;
+        store
+            .access_tokens
+            .get(token)
+            .filter(|rec| rec.expires_at > now())
+            .map(|rec| rec.client_id.clone())
+    }
+
     pub fn is_valid_access_token(&self, token: &str) -> bool {
         let Ok(store) = self.store.lock() else {
             return false;
@@ -403,8 +414,13 @@ impl OAuthServer {
 
 /// Derive the externally visible issuer URL from request headers.
 pub(crate) fn issuer_from(req: &Request<Body>) -> String {
-    let raw_host = req
-        .headers()
+    issuer_from_headers(req.headers())
+}
+
+/// Header-only form of [`issuer_from`], for handlers that receive the header
+/// map instead of the full request.
+pub(crate) fn issuer_from_headers(headers: &axum::http::HeaderMap) -> String {
+    let raw_host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("127.0.0.1:39127");
@@ -421,8 +437,7 @@ pub(crate) fn issuer_from(req: &Request<Body>) -> String {
     };
     // Honor X-Forwarded-Proto (reverse-tunnel setups need it) but only its
     // two legal values; anything else falls back to the loopback heuristic.
-    let forwarded = req
-        .headers()
+    let forwarded = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
@@ -454,7 +469,7 @@ fn redirect_uri_allowed(uri: &str) -> bool {
 
 /// True when an authority (host[:port]) names a loopback host. Handles
 /// bracketed IPv6 and strips any userinfo.
-fn is_loopback_authority(authority: &str) -> bool {
+pub(crate) fn is_loopback_authority(authority: &str) -> bool {
     let authority = authority.rsplit('@').next().unwrap_or("");
     let host = if let Some(rest) = authority.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
@@ -691,7 +706,9 @@ pub struct AuthorizeForm {
 /// POST /oauth/authorize — consent decision, redirects back with a code.
 ///
 /// Defense in depth against drive-by form posts from web pages:
-/// - Origin, when present, must be the loopback origin of this server;
+/// - Origin, when present, must be this server's own origin: loopback on
+///   direct access, or the tunnel origin (Host + X-Forwarded-Proto) when the
+///   consent page is reached through a reverse tunnel;
 /// - the consent form carries a single-use CSRF token;
 /// - approval requires re-entering the local static bearer token.
 pub async fn authorize_post(
@@ -700,7 +717,7 @@ pub async fn authorize_post(
     body: String,
 ) -> Response {
     if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if !is_loopback_origin(origin) {
+        if !consent_origin_allowed(origin, &headers) {
             return oauth_error("invalid_request", "cross-origin consent is not allowed");
         }
     }
@@ -762,6 +779,18 @@ fn is_loopback_origin(origin: &str) -> bool {
     let Some(rest) = rest else { return false };
     let authority = rest.split('/').next().unwrap_or("");
     is_loopback_authority(authority)
+}
+
+/// The consent POST must come from the page this server itself served. The
+/// Origin is accepted when it is loopback (direct access) or when it equals
+/// the issuer these headers imply — so a browser sitting on a tunnel domain
+/// (Host + X-Forwarded-Proto) can approve, while a cross-site form post from
+/// any other origin is still refused.
+fn consent_origin_allowed(origin: &str, headers: &axum::http::HeaderMap) -> bool {
+    if is_loopback_origin(origin) {
+        return true;
+    }
+    origin == issuer_from_headers(headers)
 }
 
 fn redirect_with(uri: &str, params: &[(&str, &str)], state: Option<&str>) -> Response {
@@ -986,6 +1015,27 @@ mod tests {
         assert!(is_loopback_origin("https://[::1]:8443"));
         assert!(!is_loopback_origin("https://evil.example.com"));
         assert!(!is_loopback_origin("null"));
+    }
+
+    #[test]
+    fn consent_origin_accepts_tunnel_origin() {
+        // Behind a reverse tunnel the browser sits on the tunnel domain:
+        // Host carries that domain and X-Forwarded-Proto marks it https.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::HOST, "abc-def.trycloudflare.com".parse().expect("host"));
+        headers.insert("x-forwarded-proto", "https".parse().expect("xfp"));
+        assert!(consent_origin_allowed("https://abc-def.trycloudflare.com", &headers));
+        // Any other origin is still a cross-site post, even a lookalike.
+        assert!(!consent_origin_allowed("https://evil.example.com", &headers));
+        assert!(!consent_origin_allowed(
+            "https://abc-def.trycloudflare.com.evil.com",
+            &headers
+        ));
+        assert!(!consent_origin_allowed("http://abc-def.trycloudflare.com", &headers));
+        // Loopback stays allowed without tunnel headers.
+        let plain = axum::http::HeaderMap::new();
+        assert!(consent_origin_allowed("http://127.0.0.1:39127", &plain));
+        assert!(!consent_origin_allowed("https://evil.example.com", &plain));
     }
 
     #[test]

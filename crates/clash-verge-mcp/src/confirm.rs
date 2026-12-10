@@ -78,6 +78,21 @@ impl PendingAction {
 struct Entry {
     action: PendingAction,
     expires_at: Instant,
+    /// MCP session the token was minted on. `confirm_action` / `cancel_action`
+    /// from a different session cannot spend it, so a token leaked into
+    /// another client's context stays unusable there.
+    session_id: Option<String>,
+}
+
+/// Result of spending a confirmation token.
+#[derive(Debug)]
+pub enum TakeOutcome {
+    /// Token existed, matched the session and was consumed.
+    Taken(PendingAction),
+    /// Token exists but was minted on a different MCP session; NOT consumed.
+    WrongSession,
+    /// Token unknown, already used or expired.
+    Missing,
 }
 
 #[derive(Default)]
@@ -86,13 +101,15 @@ pub struct ConfirmationStore {
 }
 
 impl ConfirmationStore {
-    /// Register a pending action and return its single-use token.
-    pub fn register(&self, action: PendingAction, ttl: Duration) -> String {
+    /// Register a pending action and return its single-use token, bound to
+    /// the calling MCP session when one is known.
+    pub fn register(&self, action: PendingAction, ttl: Duration, session_id: Option<String>) -> String {
         self.sweep();
         let token = uuid::Uuid::new_v4().simple().to_string();
         let entry = Entry {
             action,
             expires_at: Instant::now() + ttl,
+            session_id,
         };
         self.pending
             .lock()
@@ -101,15 +118,29 @@ impl ConfirmationStore {
         token
     }
 
-    /// Take the action for a token if present and unexpired. Single-use:
-    /// a successful take removes the token.
-    pub fn take(&self, token: &str) -> Option<PendingAction> {
+    /// Take the action for a token if present, unexpired and bound to this
+    /// session. Single-use: a successful take removes the token. A session
+    /// mismatch does NOT consume the token, so probing from another session
+    /// cannot burn someone else's pending action. Unbound tokens (minted
+    /// before binding existed, or on a sessionless transport) stay spendable
+    /// from any session.
+    pub fn take_for_session(&self, token: &str, session_id: Option<&str>) -> TakeOutcome {
         self.sweep();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(token)
-            .map(|e| e.action)
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mismatch = match (pending.get(token).and_then(|e| e.session_id.as_deref()), session_id) {
+            (Some(bound), Some(current)) => bound != current,
+            // A bound token cannot be spent without its session; an unbound
+            // token imposes no constraint.
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if mismatch {
+            return TakeOutcome::WrongSession;
+        }
+        match pending.remove(token) {
+            Some(e) => TakeOutcome::Taken(e.action),
+            None => TakeOutcome::Missing,
+        }
     }
 
     /// Drop expired entries.
@@ -134,16 +165,50 @@ mod tests {
     #[test]
     fn tokens_are_single_use() {
         let store = ConfirmationStore::default();
-        let token = store.register(PendingAction::CloseAllConnections, Duration::from_secs(60));
-        assert!(store.take(&token).is_some());
-        assert!(store.take(&token).is_none(), "second use must fail");
+        let token = store.register(PendingAction::CloseAllConnections, Duration::from_secs(60), None);
+        assert!(matches!(store.take_for_session(&token, None), TakeOutcome::Taken(_)));
+        assert!(
+            matches!(store.take_for_session(&token, None), TakeOutcome::Missing),
+            "second use must fail"
+        );
     }
 
     #[test]
     fn expired_tokens_do_not_execute() {
         let store = ConfirmationStore::default();
-        let token = store.register(PendingAction::CloseAllConnections, Duration::from_millis(0));
+        let token = store.register(PendingAction::CloseAllConnections, Duration::from_millis(0), None);
         std::thread::sleep(Duration::from_millis(5));
-        assert!(store.take(&token).is_none(), "expired token must not execute");
+        assert!(
+            matches!(store.take_for_session(&token, None), TakeOutcome::Missing),
+            "expired token must not execute"
+        );
+    }
+
+    #[test]
+    fn tokens_are_bound_to_their_session() {
+        let store = ConfirmationStore::default();
+        let token = store.register(
+            PendingAction::CloseAllConnections,
+            Duration::from_secs(60),
+            Some("session-a".to_string()),
+        );
+        // Another session cannot spend it, and the probe does not consume it.
+        assert!(matches!(
+            store.take_for_session(&token, Some("session-b")),
+            TakeOutcome::WrongSession
+        ));
+        assert!(matches!(
+            store.take_for_session(&token, None),
+            TakeOutcome::WrongSession
+        ));
+        // The owning session still can, exactly once.
+        assert!(matches!(
+            store.take_for_session(&token, Some("session-a")),
+            TakeOutcome::Taken(_)
+        ));
+        assert!(matches!(
+            store.take_for_session(&token, Some("session-a")),
+            TakeOutcome::Missing
+        ));
     }
 }
