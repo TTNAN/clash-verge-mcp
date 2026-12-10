@@ -19,6 +19,9 @@ interface ItemProps {
   children?: ReactNode
   secondary?: ReactNode
   onClick?: () => void | Promise<any>
+  // Render children on their own row below the label/description instead of
+  // squeezed to the right of long secondary text.
+  stacked?: boolean
 }
 
 export const SettingItem: React.FC<ItemProps> = ({
@@ -28,6 +31,7 @@ export const SettingItem: React.FC<ItemProps> = ({
   children,
   secondary,
   onClick,
+  stacked = false,
 }) => {
   const clickable = !!onClick
 
@@ -48,6 +52,35 @@ export const SettingItem: React.FC<ItemProps> = ({
         onClick()
       }
     }
+  }
+
+  if (stacked && !clickable) {
+    return (
+      <ListItem
+        data-setting-target={searchTarget}
+        sx={{
+          display: 'block',
+          pt: '5px',
+          pb: '5px',
+          '&:hover': { bgcolor: 'action.hover' },
+        }}
+      >
+        <ListItemText primary={primary} secondary={secondary} />
+        {children ? (
+          <Box
+            sx={{
+              mt: 1,
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 1,
+              alignItems: 'center',
+            }}
+          >
+            {children}
+          </Box>
+        ) : null}
+      </ListItem>
+    )
   }
 
   return clickable ? (

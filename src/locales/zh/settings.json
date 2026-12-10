@@ -246,6 +246,12 @@
         "allow": "允许",
         "deny": "拒绝",
         "waiting": "等待确认请求…"
+      },
+      "subsections": {
+        "basic": "基本与连接",
+        "security": "安全",
+        "tools": "工具与记录",
+        "advanced": "高级（云端接入）"
       }
     }
   },

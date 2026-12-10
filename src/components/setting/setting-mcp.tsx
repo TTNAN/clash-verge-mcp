@@ -1,5 +1,6 @@
 import {
   ContentCopyRounded,
+  ExpandMoreRounded,
   ListAltRounded,
   RefreshRounded,
   VisibilityOffRounded,
@@ -9,13 +10,16 @@ import {
   Alert,
   Box,
   Button,
-  FormControlLabel,
+  Collapse,
   IconButton,
+  List,
+  ListSubheader,
   MenuItem,
   Select,
   TextField,
   Typography,
 } from '@mui/material'
+import type { SxProps, Theme } from '@mui/material'
 import { useLockFn } from 'ahooks'
 import dayjs from 'dayjs'
 import { useEffect, useState } from 'react'
@@ -36,6 +40,27 @@ import { GuardState } from './mods/guard-state'
 import { SettingItem, SettingList } from './mods/setting-comp'
 
 const DEFAULT_PORT = 39127
+
+// Opaque fill so inputs stay readable over a custom background image.
+const inputSx: SxProps<Theme> = {
+  bgcolor: ({ palette }) => (palette.mode === 'dark' ? '#282a36' : '#ffffff'),
+  borderRadius: 1,
+}
+
+const GroupHeader = ({ label }: { label: string }) => (
+  <ListSubheader
+    disableSticky
+    sx={{
+      background: 'transparent',
+      fontSize: '13px',
+      fontWeight: 700,
+      color: 'text.secondary',
+      lineHeight: '32px',
+    }}
+  >
+    {label}
+  </ListSubheader>
+)
 
 // Grouping of the MCP tool catalog shown in the tools dialog. Mirrors the
 // server-side annotations (docs/mcp-remote-access.md keeps the same list).
@@ -175,6 +200,7 @@ const SettingMcp = ({ onError }: Props) => {
         : 'native'
     : 'native'
   const [toolsOpen, setToolsOpen] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [auditFilter, setAuditFilter] = useState('')
   const [auditOutcome, setAuditOutcome] = useState('all')
 
@@ -335,168 +361,358 @@ const SettingMcp = ({ onError }: Props) => {
       <Alert severity="warning" sx={{ mx: 2, mb: 1 }}>
         {t('settings.sections.mcp.banner')}
       </Alert>
-      <SettingItem
-        data-setting-target="settings.sections.mcp.toggles.enable"
-        label={t('settings.sections.mcp.toggles.enable')}
+      <Box
+        sx={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'flex-start',
+          columnGap: 2,
+        }}
       >
-        <GuardState
-          value={state?.enabled ?? false}
-          valueProps="checked"
-          onCatch={onError}
-          onFormat={switchChangeValue}
-          onChange={(enabled) => {
-            setState((prev) => (prev ? { ...prev, enabled } : prev))
-          }}
-          onGuard={async (enabled) => {
-            try {
-              await applyConfig(enabled, state?.port ?? DEFAULT_PORT)
-            } catch (err) {
-              setState((prev) => (prev ? { ...prev, enabled: !enabled } : prev))
-              throw err
+        <Box sx={{ flex: '1 1 240px', minWidth: 220 }}>
+          <List
+            subheader={
+              <GroupHeader
+                label={t('settings.sections.mcp.subsections.basic')}
+              />
             }
-          }}
-        >
-          <Switch edge="end" />
-        </GuardState>
-      </SettingItem>
+          >
+            <SettingItem
+              data-setting-target="settings.sections.mcp.toggles.enable"
+              label={t('settings.sections.mcp.toggles.enable')}
+            >
+              <GuardState
+                value={state?.enabled ?? false}
+                valueProps="checked"
+                onCatch={onError}
+                onFormat={switchChangeValue}
+                onChange={(enabled) => {
+                  setState((prev) => (prev ? { ...prev, enabled } : prev))
+                }}
+                onGuard={async (enabled) => {
+                  try {
+                    await applyConfig(enabled, state?.port ?? DEFAULT_PORT)
+                  } catch (err) {
+                    setState((prev) =>
+                      prev ? { ...prev, enabled: !enabled } : prev,
+                    )
+                    throw err
+                  }
+                }}
+              >
+                <Switch edge="end" />
+              </GuardState>
+            </SettingItem>
 
-      <SettingItem
-        data-setting-target="settings.sections.mcp.fields.port"
-        label={t('settings.sections.mcp.fields.port')}
-        secondary={t('settings.sections.mcp.fields.portHint')}
-      >
-        <TextField
-          size="small"
-          sx={{ width: 120 }}
-          value={portText}
-          onChange={(e) => setPortText(e.target.value)}
-          onBlur={commitPort}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') commitPort()
-          }}
-          slotProps={{ htmlInput: { inputMode: 'numeric' } }}
-        />
-      </SettingItem>
+            <SettingItem
+              data-setting-target="settings.sections.mcp.fields.port"
+              label={t('settings.sections.mcp.fields.port')}
+              secondary={t('settings.sections.mcp.fields.portHint')}
+            >
+              <TextField
+                size="small"
+                sx={[{ width: 120 }, inputSx]}
+                value={portText}
+                onChange={(e) => setPortText(e.target.value)}
+                onBlur={commitPort}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') commitPort()
+                }}
+                slotProps={{ htmlInput: { inputMode: 'numeric' } }}
+              />
+            </SettingItem>
 
-      <SettingItem
-        data-setting-target="settings.sections.mcp.toggles.confirmation"
-        label={t('settings.sections.mcp.toggles.confirmation')}
-        secondary={t('settings.sections.mcp.toggles.confirmationHint')}
-      >
-        <GuardState
-          value={state?.require_confirmation ?? true}
-          valueProps="checked"
-          onCatch={onError}
-          onFormat={switchChangeValue}
-          onChange={(v) => {
-            setState((prev) =>
-              prev ? { ...prev, require_confirmation: v } : prev,
-            )
-          }}
-          onGuard={async (v) => {
-            try {
-              await applyOptions({ require_confirmation: v })
-            } catch (err) {
-              setState((prev) =>
-                prev ? { ...prev, require_confirmation: !v } : prev,
-              )
-              throw err
+            <SettingItem
+              data-setting-target="settings.sections.mcp.fields.status"
+              label={t('settings.sections.mcp.fields.status')}
+              secondary={
+                state?.running
+                  ? t('settings.sections.mcp.statuses.listening', {
+                      addr: state.bind_addr ?? `${state.host}:${state.port}`,
+                    })
+                  : t('settings.sections.mcp.statuses.stopped')
+              }
+            >
+              <Box
+                sx={{
+                  width: 10,
+                  height: 10,
+                  borderRadius: '50%',
+                  bgcolor: state?.running ? 'success.main' : 'text.disabled',
+                }}
+              />
+            </SettingItem>
+
+            <SettingItem
+              data-setting-target="settings.sections.mcp.fields.token"
+              label={t('settings.sections.mcp.fields.token')}
+              secondary={
+                <Typography
+                  component="span"
+                  variant="caption"
+                  sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}
+                >
+                  {state
+                    ? tokenVisible
+                      ? state.token
+                      : '\u2022'.repeat(Math.min(state.token.length, 24))
+                    : '-'}
+                </Typography>
+              }
+            >
+              <IconButton
+                size="small"
+                title={t(
+                  tokenVisible
+                    ? 'settings.sections.mcp.actions.hide'
+                    : 'settings.sections.mcp.actions.show',
+                )}
+                onClick={() => setTokenVisible((v) => !v)}
+              >
+                {tokenVisible ? (
+                  <VisibilityOffRounded fontSize="small" />
+                ) : (
+                  <VisibilityRounded fontSize="small" />
+                )}
+              </IconButton>
+              <IconButton
+                size="small"
+                title={t('settings.sections.mcp.actions.copy')}
+                onClick={onCopyToken}
+              >
+                <ContentCopyRounded fontSize="small" />
+              </IconButton>
+              <IconButton
+                size="small"
+                title={t('settings.sections.mcp.actions.regenerate')}
+                onClick={() => setConfirmRegenerate(true)}
+              >
+                <RefreshRounded fontSize="small" />
+              </IconButton>
+            </SettingItem>
+
+            <SettingItem
+              data-setting-target="settings.sections.mcp.fields.clientConfig"
+              label={t('settings.sections.mcp.fields.clientConfig')}
+              secondary={t('settings.sections.mcp.fields.clientConfigHint')}
+              stacked
+            >
+              <Button
+                size="small"
+                variant="outlined"
+                startIcon={<ContentCopyRounded fontSize="small" />}
+                onClick={onCopyClientConfig}
+                sx={{ whiteSpace: 'nowrap' }}
+              >
+                {t('settings.sections.mcp.actions.copyConfig')}
+              </Button>
+              <Button
+                size="small"
+                variant="outlined"
+                startIcon={<ContentCopyRounded fontSize="small" />}
+                onClick={onCopyServerUrl}
+                sx={{ whiteSpace: 'nowrap' }}
+              >
+                {t('settings.sections.mcp.actions.copyUrl')}
+              </Button>
+            </SettingItem>
+          </List>
+        </Box>
+
+        <Box sx={{ flex: '1 1 240px', minWidth: 220 }}>
+          <List
+            subheader={
+              <GroupHeader
+                label={t('settings.sections.mcp.subsections.security')}
+              />
             }
-          }}
-        >
-          <Switch edge="end" />
-        </GuardState>
-      </SettingItem>
+          >
+            <SettingItem
+              data-setting-target="settings.sections.mcp.toggles.confirmation"
+              label={t('settings.sections.mcp.toggles.confirmation')}
+              secondary={t('settings.sections.mcp.toggles.confirmationHint')}
+            >
+              <GuardState
+                value={state?.require_confirmation ?? true}
+                valueProps="checked"
+                onCatch={onError}
+                onFormat={switchChangeValue}
+                onChange={(v) => {
+                  setState((prev) =>
+                    prev ? { ...prev, require_confirmation: v } : prev,
+                  )
+                }}
+                onGuard={async (v) => {
+                  try {
+                    await applyOptions({ require_confirmation: v })
+                  } catch (err) {
+                    setState((prev) =>
+                      prev ? { ...prev, require_confirmation: !v } : prev,
+                    )
+                    throw err
+                  }
+                }}
+              >
+                <Switch edge="end" />
+              </GuardState>
+            </SettingItem>
 
-      <SettingItem
-        data-setting-target="settings.sections.mcp.toggles.oauth"
-        label={t('settings.sections.mcp.toggles.oauth')}
-        secondary={t('settings.sections.mcp.toggles.oauthHint')}
-      >
-        <GuardState
-          value={state?.oauth_enabled ?? false}
-          valueProps="checked"
-          onCatch={onError}
-          onFormat={switchChangeValue}
-          onChange={(v) => {
-            setState((prev) => (prev ? { ...prev, oauth_enabled: v } : prev))
-          }}
-          onGuard={async (v) => {
-            try {
-              await applyOptions({ oauth_enabled: v })
-            } catch (err) {
-              setState((prev) => (prev ? { ...prev, oauth_enabled: !v } : prev))
-              throw err
+            <SettingItem
+              data-setting-target="settings.sections.mcp.toggles.readOnly"
+              label={t('settings.sections.mcp.toggles.readOnly')}
+              secondary={t('settings.sections.mcp.toggles.readOnlyHint')}
+            >
+              <GuardState
+                value={state?.read_only ?? false}
+                valueProps="checked"
+                onCatch={onError}
+                onFormat={switchChangeValue}
+                onChange={(v) => {
+                  setState((prev) => (prev ? { ...prev, read_only: v } : prev))
+                }}
+                onGuard={async (v) => {
+                  try {
+                    await applyOptions({ read_only: v })
+                  } catch (err) {
+                    setState((prev) =>
+                      prev ? { ...prev, read_only: !v } : prev,
+                    )
+                    throw err
+                  }
+                }}
+              >
+                <Switch edge="end" />
+              </GuardState>
+            </SettingItem>
+
+            <SettingItem
+              data-setting-target="settings.sections.mcp.fields.confirmMode"
+              label={t('settings.sections.mcp.fields.confirmMode')}
+              secondary={t(CONFIRM_MODE_HINT_KEYS[confirmMode])}
+              stacked
+            >
+              <Select
+                size="small"
+                sx={[{ width: 220 }, inputSx]}
+                value={confirmMode}
+                onChange={(e) => {
+                  const mode = e.target.value as ConfirmMode
+                  applyOptions({
+                    require_human_confirmation: mode === 'strict',
+                    allow_self_confirm: mode === 'token',
+                  }).catch(onError)
+                }}
+              >
+                {CONFIRM_MODE_IDS.map((mode) => (
+                  <MenuItem key={mode} value={mode}>
+                    {t(CONFIRM_MODE_LABEL_KEYS[mode])}
+                  </MenuItem>
+                ))}
+              </Select>
+            </SettingItem>
+
+            <SettingItem
+              data-setting-target="settings.sections.mcp.subsections.advanced"
+              label={t('settings.sections.mcp.subsections.advanced')}
+              extra={
+                <ExpandMoreRounded
+                  fontSize="small"
+                  sx={{
+                    ml: 0.5,
+                    transition: 'transform 150ms',
+                    transform: advancedOpen ? 'rotate(180deg)' : 'none',
+                  }}
+                />
+              }
+              onClick={() => setAdvancedOpen((v) => !v)}
+            />
+            <Collapse in={advancedOpen}>
+              <SettingItem
+                data-setting-target="settings.sections.mcp.toggles.oauth"
+                label={t('settings.sections.mcp.toggles.oauth')}
+                secondary={t('settings.sections.mcp.toggles.oauthHint')}
+              >
+                <GuardState
+                  value={state?.oauth_enabled ?? false}
+                  valueProps="checked"
+                  onCatch={onError}
+                  onFormat={switchChangeValue}
+                  onChange={(v) => {
+                    setState((prev) =>
+                      prev ? { ...prev, oauth_enabled: v } : prev,
+                    )
+                  }}
+                  onGuard={async (v) => {
+                    try {
+                      await applyOptions({ oauth_enabled: v })
+                    } catch (err) {
+                      setState((prev) =>
+                        prev ? { ...prev, oauth_enabled: !v } : prev,
+                      )
+                      throw err
+                    }
+                  }}
+                >
+                  <Switch edge="end" />
+                </GuardState>
+              </SettingItem>
+
+              <SettingItem
+                data-setting-target="settings.sections.mcp.fields.allowedHosts"
+                label={t('settings.sections.mcp.fields.allowedHosts')}
+                secondary={t('settings.sections.mcp.fields.allowedHostsHint')}
+                stacked
+              >
+                <TextField
+                  size="small"
+                  sx={[{ flex: '1 1 180px', minWidth: 160 }, inputSx]}
+                  placeholder="tunnel.example.com"
+                  value={hostsText}
+                  onChange={(e) => setHostsText(e.target.value)}
+                />
+                <Button
+                  size="small"
+                  variant="outlined"
+                  onClick={() => {
+                    const hosts = hostsText
+                      .split(/[,\s]+/)
+                      .map((h) => h.trim())
+                      .filter(Boolean)
+                    applyOptions({ allowed_hosts: hosts }).catch(onError)
+                  }}
+                >
+                  {t('settings.sections.mcp.actions.save')}
+                </Button>
+              </SettingItem>
+            </Collapse>
+          </List>
+        </Box>
+
+        <Box sx={{ flex: '1 1 240px', minWidth: 220 }}>
+          <List
+            subheader={
+              <GroupHeader
+                label={t('settings.sections.mcp.subsections.tools')}
+              />
             }
-          }}
-        >
-          <Switch edge="end" />
-        </GuardState>
-      </SettingItem>
-
-      <SettingItem
-        data-setting-target="settings.sections.mcp.toggles.readOnly"
-        label={t('settings.sections.mcp.toggles.readOnly')}
-        secondary={t('settings.sections.mcp.toggles.readOnlyHint')}
-      >
-        <GuardState
-          value={state?.read_only ?? false}
-          valueProps="checked"
-          onCatch={onError}
-          onFormat={switchChangeValue}
-          onChange={(v) => {
-            setState((prev) => (prev ? { ...prev, read_only: v } : prev))
-          }}
-          onGuard={async (v) => {
-            try {
-              await applyOptions({ read_only: v })
-            } catch (err) {
-              setState((prev) => (prev ? { ...prev, read_only: !v } : prev))
-              throw err
-            }
-          }}
-        >
-          <Switch edge="end" />
-        </GuardState>
-      </SettingItem>
-
-      <SettingItem
-        data-setting-target="settings.sections.mcp.fields.confirmMode"
-        label={t('settings.sections.mcp.fields.confirmMode')}
-        secondary={t(CONFIRM_MODE_HINT_KEYS[confirmMode])}
-      >
-        <Select
-          size="small"
-          sx={{ width: 220 }}
-          value={confirmMode}
-          onChange={(e) => {
-            const mode = e.target.value as ConfirmMode
-            applyOptions({
-              require_human_confirmation: mode === 'strict',
-              allow_self_confirm: mode === 'token',
-            }).catch(onError)
-          }}
-        >
-          {CONFIRM_MODE_IDS.map((mode) => (
-            <MenuItem key={mode} value={mode}>
-              {t(CONFIRM_MODE_LABEL_KEYS[mode])}
-            </MenuItem>
-          ))}
-        </Select>
-      </SettingItem>
-
-      <SettingItem
-        data-setting-target="settings.sections.mcp.fields.disabledGroups"
-        label={t('settings.sections.mcp.fields.disabledGroups')}
-        secondary={t('settings.sections.mcp.fields.disabledGroupsHint')}
-      >
-        <Box sx={{ display: 'flex', flexWrap: 'wrap' }}>
-          {DISABLED_GROUP_IDS.map((group) => (
-            <FormControlLabel
-              key={group}
-              label={t(GROUP_LABEL_KEYS[group])}
-              control={
+          >
+            <SettingItem
+              data-setting-target="settings.sections.mcp.fields.disabledGroups"
+              label={t('settings.sections.mcp.fields.disabledGroups')}
+              secondary={t('settings.sections.mcp.fields.disabledGroupsHint')}
+            />
+            {DISABLED_GROUP_IDS.map((group) => (
+              <SettingItem
+                key={group}
+                data-setting-target={`settings.sections.mcp.groups.${group}`}
+                label={
+                  <Box component="span" sx={{ pl: 1.5 }}>
+                    {t(GROUP_LABEL_KEYS[group])}
+                  </Box>
+                }
+              >
                 <Switch
+                  edge="end"
                   size="small"
                   checked={state?.disabled_tool_groups.includes(group) ?? false}
                   onChange={(_, checked) => {
@@ -509,219 +725,105 @@ const SettingMcp = ({ onError }: Props) => {
                     )
                   }}
                 />
-              }
-            />
-          ))}
-        </Box>
-      </SettingItem>
-
-      <SettingItem
-        data-setting-target="settings.sections.mcp.fields.allowedHosts"
-        label={t('settings.sections.mcp.fields.allowedHosts')}
-        secondary={t('settings.sections.mcp.fields.allowedHostsHint')}
-      >
-        <TextField
-          size="small"
-          sx={{ width: 220, mr: 1 }}
-          placeholder="tunnel.example.com"
-          value={hostsText}
-          onChange={(e) => setHostsText(e.target.value)}
-        />
-        <Button
-          size="small"
-          variant="outlined"
-          onClick={() => {
-            const hosts = hostsText
-              .split(/[,\s]+/)
-              .map((h) => h.trim())
-              .filter(Boolean)
-            applyOptions({ allowed_hosts: hosts }).catch(onError)
-          }}
-        >
-          {t('settings.sections.mcp.actions.save')}
-        </Button>
-      </SettingItem>
-
-      <SettingItem
-        data-setting-target="settings.sections.mcp.fields.token"
-        label={t('settings.sections.mcp.fields.token')}
-        secondary={
-          <Typography
-            component="span"
-            variant="caption"
-            sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}
-          >
-            {state
-              ? tokenVisible
-                ? state.token
-                : '\u2022'.repeat(Math.min(state.token.length, 24))
-              : '-'}
-          </Typography>
-        }
-      >
-        <IconButton
-          size="small"
-          title={t(
-            tokenVisible
-              ? 'settings.sections.mcp.actions.hide'
-              : 'settings.sections.mcp.actions.show',
-          )}
-          onClick={() => setTokenVisible((v) => !v)}
-        >
-          {tokenVisible ? (
-            <VisibilityOffRounded fontSize="small" />
-          ) : (
-            <VisibilityRounded fontSize="small" />
-          )}
-        </IconButton>
-        <IconButton
-          size="small"
-          title={t('settings.sections.mcp.actions.copy')}
-          onClick={onCopyToken}
-        >
-          <ContentCopyRounded fontSize="small" />
-        </IconButton>
-        <IconButton
-          size="small"
-          title={t('settings.sections.mcp.actions.regenerate')}
-          onClick={() => setConfirmRegenerate(true)}
-        >
-          <RefreshRounded fontSize="small" />
-        </IconButton>
-      </SettingItem>
-
-      <SettingItem
-        data-setting-target="settings.sections.mcp.fields.clientConfig"
-        label={t('settings.sections.mcp.fields.clientConfig')}
-        secondary={t('settings.sections.mcp.fields.clientConfigHint')}
-      >
-        <Button
-          size="small"
-          variant="outlined"
-          startIcon={<ContentCopyRounded fontSize="small" />}
-          onClick={onCopyClientConfig}
-          sx={{ mr: 1 }}
-        >
-          {t('settings.sections.mcp.actions.copyConfig')}
-        </Button>
-        <Button
-          size="small"
-          variant="outlined"
-          startIcon={<ContentCopyRounded fontSize="small" />}
-          onClick={onCopyServerUrl}
-        >
-          {t('settings.sections.mcp.actions.copyUrl')}
-        </Button>
-      </SettingItem>
-
-      <SettingItem
-        data-setting-target="settings.sections.mcp.fields.status"
-        label={t('settings.sections.mcp.fields.status')}
-        secondary={
-          state?.running
-            ? t('settings.sections.mcp.statuses.listening', {
-                addr: state.bind_addr ?? `${state.host}:${state.port}`,
-              })
-            : t('settings.sections.mcp.statuses.stopped')
-        }
-      >
-        <Box
-          sx={{
-            width: 10,
-            height: 10,
-            borderRadius: '50%',
-            bgcolor: state?.running ? 'success.main' : 'text.disabled',
-          }}
-        />
-      </SettingItem>
-
-      <SettingItem
-        data-setting-target="settings.sections.mcp.fields.tools"
-        label={t('settings.sections.mcp.fields.tools')}
-        secondary={t('settings.sections.mcp.fields.toolsCount', {
-          count: state?.tool_count ?? 0,
-        })}
-      >
-        <IconButton
-          size="small"
-          title={t('settings.sections.mcp.actions.viewTools')}
-          onClick={() => setToolsOpen(true)}
-        >
-          <ListAltRounded fontSize="small" />
-        </IconButton>
-      </SettingItem>
-
-      <SettingItem
-        data-setting-target="settings.sections.mcp.fields.audit"
-        label={t('settings.sections.mcp.fields.audit')}
-      >
-        <TextField
-          size="small"
-          sx={{ width: 140, mr: 1 }}
-          placeholder={t('settings.sections.mcp.auditFilter.toolPlaceholder')}
-          value={auditFilter}
-          onChange={(e) => setAuditFilter(e.target.value)}
-        />
-        <Select
-          size="small"
-          sx={{ width: 110, mr: 1 }}
-          value={auditOutcome}
-          onChange={(e) => setAuditOutcome(e.target.value)}
-        >
-          <MenuItem value="all">
-            {t('settings.sections.mcp.auditFilter.outcomeAll')}
-          </MenuItem>
-          <MenuItem value="ok">ok</MenuItem>
-          <MenuItem value="error">error</MenuItem>
-          <MenuItem value="rejected">rejected</MenuItem>
-          <MenuItem value="requested">requested</MenuItem>
-        </Select>
-        <IconButton
-          size="small"
-          title={t('settings.sections.mcp.actions.refresh')}
-          onClick={refresh}
-        >
-          <RefreshRounded fontSize="small" />
-        </IconButton>
-      </SettingItem>
-      {audit.length === 0 ? (
-        <Typography
-          variant="caption"
-          color="text.secondary"
-          sx={{ px: 2, display: 'block', pb: 1 }}
-        >
-          {t('settings.sections.mcp.fields.auditEmpty')}
-        </Typography>
-      ) : (
-        <Box sx={{ px: 2, pb: 1 }}>
-          {audit
-            .filter(
-              (entry) =>
-                (auditOutcome === 'all' || entry.outcome === auditOutcome) &&
-                (!auditFilter.trim() ||
-                  entry.tool
-                    .toLowerCase()
-                    .includes(auditFilter.trim().toLowerCase())),
-            )
-            .map((entry) => (
-              <Typography
-                key={entry.entryKey}
-                variant="caption"
-                component="div"
-                sx={{
-                  fontFamily: 'monospace',
-                  color:
-                    entry.outcome === 'ok' ? 'text.secondary' : 'error.main',
-                }}
-              >
-                {entry.ts_unix
-                  ? dayjs(entry.ts_unix * 1000).format('MM-DD HH:mm:ss')
-                  : '--'}{' '}
-                {entry.tool} {entry.outcome}
-              </Typography>
+              </SettingItem>
             ))}
+
+            <SettingItem
+              data-setting-target="settings.sections.mcp.fields.tools"
+              label={t('settings.sections.mcp.fields.tools')}
+              secondary={t('settings.sections.mcp.fields.toolsCount', {
+                count: state?.tool_count ?? 0,
+              })}
+            >
+              <IconButton
+                size="small"
+                title={t('settings.sections.mcp.actions.viewTools')}
+                onClick={() => setToolsOpen(true)}
+              >
+                <ListAltRounded fontSize="small" />
+              </IconButton>
+            </SettingItem>
+
+            <SettingItem
+              data-setting-target="settings.sections.mcp.fields.audit"
+              label={t('settings.sections.mcp.fields.audit')}
+              stacked
+            >
+              <TextField
+                size="small"
+                sx={[{ width: 140 }, inputSx]}
+                placeholder={t(
+                  'settings.sections.mcp.auditFilter.toolPlaceholder',
+                )}
+                value={auditFilter}
+                onChange={(e) => setAuditFilter(e.target.value)}
+              />
+              <Select
+                size="small"
+                sx={[{ width: 124 }, inputSx]}
+                value={auditOutcome}
+                onChange={(e) => setAuditOutcome(e.target.value)}
+              >
+                <MenuItem value="all">
+                  {t('settings.sections.mcp.auditFilter.outcomeAll')}
+                </MenuItem>
+                <MenuItem value="ok">ok</MenuItem>
+                <MenuItem value="error">error</MenuItem>
+                <MenuItem value="rejected">rejected</MenuItem>
+                <MenuItem value="requested">requested</MenuItem>
+              </Select>
+              <IconButton
+                size="small"
+                title={t('settings.sections.mcp.actions.refresh')}
+                onClick={refresh}
+              >
+                <RefreshRounded fontSize="small" />
+              </IconButton>
+            </SettingItem>
+            {audit.length === 0 ? (
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                sx={{ px: 2, display: 'block', pb: 1 }}
+              >
+                {t('settings.sections.mcp.fields.auditEmpty')}
+              </Typography>
+            ) : (
+              <Box sx={{ px: 2, pb: 1, maxHeight: 240, overflowY: 'auto' }}>
+                {audit
+                  .filter(
+                    (entry) =>
+                      (auditOutcome === 'all' ||
+                        entry.outcome === auditOutcome) &&
+                      (!auditFilter.trim() ||
+                        entry.tool
+                          .toLowerCase()
+                          .includes(auditFilter.trim().toLowerCase())),
+                  )
+                  .map((entry) => (
+                    <Typography
+                      key={entry.entryKey}
+                      variant="caption"
+                      component="div"
+                      sx={{
+                        fontFamily: 'monospace',
+                        color:
+                          entry.outcome === 'ok'
+                            ? 'text.secondary'
+                            : 'error.main',
+                      }}
+                    >
+                      {entry.ts_unix
+                        ? dayjs(entry.ts_unix * 1000).format('MM-DD HH:mm:ss')
+                        : '--'}{' '}
+                      {entry.tool} {entry.outcome}
+                    </Typography>
+                  ))}
+              </Box>
+            )}
+          </List>
         </Box>
-      )}
+      </Box>
       <BaseDialog
         title={t('settings.sections.mcp.toolsDialog.title')}
         open={toolsOpen}
@@ -752,7 +854,7 @@ const SettingMcp = ({ onError }: Props) => {
                 color="text.secondary"
                 sx={{ fontFamily: 'monospace', lineHeight: 1.8 }}
               >
-                {present.join('、')}
+                {present.join('\u3001')}
               </Typography>
             </Box>
           )

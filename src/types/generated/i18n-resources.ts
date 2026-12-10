@@ -1498,6 +1498,12 @@ export interface TranslationResources {
             listening: string
             stopped: string
           }
+          subsections: {
+            advanced: string
+            basic: string
+            security: string
+            tools: string
+          }
           title: string
           toggles: {
             confirmation: string

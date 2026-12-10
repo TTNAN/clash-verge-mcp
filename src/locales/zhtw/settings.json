@@ -246,6 +246,12 @@
         "allow": "允許",
         "deny": "拒絕",
         "waiting": "等待確認請求…"
+      },
+      "subsections": {
+        "basic": "基本與連線",
+        "security": "安全",
+        "tools": "工具與記錄",
+        "advanced": "進階（雲端接入）"
       }
     }
   },

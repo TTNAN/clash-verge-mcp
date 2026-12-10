@@ -108,19 +108,10 @@ const SettingPage = () => {
               <Box
                 sx={{
                   borderRadius: 2,
-                  marginBottom: 1.5,
                   backgroundColor: isDark ? '#282a36' : '#ffffff',
                 }}
               >
                 <SettingClash onError={onError} />
-              </Box>
-              <Box
-                sx={{
-                  borderRadius: 2,
-                  backgroundColor: isDark ? '#282a36' : '#ffffff',
-                }}
-              >
-                <SettingMcp onError={onError} />
               </Box>
             </Grid>
             <Grid size={6}>
@@ -140,6 +131,16 @@ const SettingPage = () => {
                 }}
               >
                 <SettingVergeAdvanced onError={onError} />
+              </Box>
+            </Grid>
+            <Grid size={12}>
+              <Box
+                sx={{
+                  borderRadius: 2,
+                  backgroundColor: isDark ? '#282a36' : '#ffffff',
+                }}
+              >
+                <SettingMcp onError={onError} />
               </Box>
             </Grid>
           </Grid>

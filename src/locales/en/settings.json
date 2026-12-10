@@ -246,6 +246,12 @@
         "allow": "Allow",
         "deny": "Deny",
         "waiting": "Waiting for a confirmation request…"
+      },
+      "subsections": {
+        "basic": "Basics & Connection",
+        "security": "Security",
+        "tools": "Tools & Audit",
+        "advanced": "Advanced (Cloud Access)"
       }
     }
   },
