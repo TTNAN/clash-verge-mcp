@@ -2433,3 +2433,63 @@ async fn host_guard_rejects_foreign_hosts() {
     assert_eq!(tunneled.status(), 200, "allowed_hosts entry must pass");
     server.stop().await;
 }
+
+#[tokio::test]
+async fn destructive_annotations_match_gating() {
+    use rmcp::{
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    // Every tool that executes through the confirmation gate, plus
+    // confirm_action which runs them. Keep in sync with gated() call sites;
+    // this test fails when a tool's destructive_hint and its gating drift.
+    const DESTRUCTIVE: &[&str] = &[
+        "add_custom_rule",
+        "apply_scene",
+        "close_all_connections",
+        "close_connection",
+        "confirm_action",
+        "create_profile",
+        "delete_custom_rule",
+        "delete_profile",
+        "delete_scene",
+        "flush_dns_cache",
+        "flush_fakeip_cache",
+        "import_profile",
+        "refresh_profile",
+        "restart_core",
+        "revoke_oauth_client",
+        "set_mixed_port",
+        "set_system_proxy",
+        "set_tun_mode",
+        "switch_profile",
+    ];
+
+    let server = start(Arc::new(MockCore::default()), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let tools = client.list_tools(Default::default()).await.expect("list_tools");
+    assert_eq!(tools.tools.len(), 50, "tool count changed; update this test");
+    for tool in &tools.tools {
+        let hint = tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.destructive_hint)
+            .unwrap_or(false);
+        let gated = DESTRUCTIVE.contains(&tool.name.as_ref());
+        assert_eq!(
+            hint, gated,
+            "tool {}: destructive_hint={hint} but gated={gated}",
+            tool.name
+        );
+    }
+
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
