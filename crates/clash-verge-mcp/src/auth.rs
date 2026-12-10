@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 
-use crate::oauth::{issuer_from, OAuthServer};
+use crate::oauth::{is_loopback_authority, issuer_from, OAuthServer};
 
 /// Auth inputs shared by the middleware.
 #[derive(Clone)]
@@ -26,19 +26,72 @@ pub struct AuthState {
     pub oauth: Arc<OAuthServer>,
 }
 
+/// Authenticated caller identity, inserted into request extensions by the
+/// bearer middleware and read by the MCP layer for audit attribution.
+#[derive(Debug, Clone)]
+pub struct CallerIdentity(pub String);
+
+/// MCP spec hardening against DNS rebinding: when a browser-grade request
+/// carries an Origin header, that origin must be this server itself — a
+/// loopback origin, or the same authority the request's Host header names
+/// (which is what a reverse-tunnel deployment looks like). Requests without
+/// an Origin header (every normal MCP client) still need the bearer token.
+fn rebinding_rejection(req: &Request<Body>) -> Option<Response> {
+    let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok())?;
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if is_loopback_authority(authority) {
+        return None;
+    }
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !host.is_empty() && authority.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            "cross-origin request rejected (DNS rebinding protection)",
+        )
+            .into_response(),
+    )
+}
+
 /// Reject requests whose `Authorization: Bearer <token>` matches neither the
-/// static token nor a live OAuth access token.
-pub async fn require_bearer(State(state): State<AuthState>, req: Request<Body>, next: Next) -> Response {
-    let ok = req
+/// static token nor a live OAuth access token. On success, tag the request
+/// with a [`CallerIdentity`] (`static-token` or `oauth:<client_id>`) so the
+/// audit log can attribute every tool call to its caller.
+pub async fn require_bearer(State(state): State<AuthState>, mut req: Request<Body>, next: Next) -> Response {
+    if let Some(rejection) = rebinding_rejection(&req) {
+        return rejection;
+    }
+    let token = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|given| {
-            constant_time_eq(given.as_bytes(), state.token.as_bytes()) || state.oauth.is_valid_access_token(given)
-        });
+        .map(str::to_owned);
+    let ok = token.as_deref().is_some_and(|given| {
+        constant_time_eq(given.as_bytes(), state.token.as_bytes()) || state.oauth.is_valid_access_token(given)
+    });
 
     if ok {
+        let identity = match token.as_deref() {
+            Some(given) if constant_time_eq(given.as_bytes(), state.token.as_bytes()) => {
+                CallerIdentity("static-token".to_string())
+            }
+            Some(given) => CallerIdentity(match state.oauth.access_token_client(given) {
+                Some(client_id) => format!("oauth:{client_id}"),
+                None => "unknown".to_string(),
+            }),
+            None => CallerIdentity("unknown".to_string()),
+        };
+        req.extensions_mut().insert(identity);
         next.run(req).await
     } else {
         let issuer = issuer_from(&req);
@@ -63,7 +116,43 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::constant_time_eq;
+    use super::{constant_time_eq, rebinding_rejection};
+    use axum::http::Request;
+
+    fn req_with(origin: Option<&str>, host: Option<&str>) -> Request<axum::body::Body> {
+        let mut builder = Request::builder().method("POST").uri("/mcp");
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        if let Some(host) = host {
+            builder = builder.header("host", host);
+        }
+        builder.body(axum::body::Body::empty()).expect("request")
+    }
+
+    #[test]
+    fn rebinding_rules() {
+        // No Origin header: not a browser post, bearer auth decides.
+        assert!(rebinding_rejection(&req_with(None, Some("127.0.0.1:39127"))).is_none());
+        // Loopback origins are always fine.
+        assert!(rebinding_rejection(&req_with(Some("http://127.0.0.1:39127"), Some("127.0.0.1:39127"))).is_none());
+        // Tunnel: origin authority matching the Host header is same-origin.
+        assert!(rebinding_rejection(&req_with(
+            Some("https://abc.trycloudflare.com"),
+            Some("abc.trycloudflare.com")
+        ))
+        .is_none());
+        // A foreign origin is a cross-site post: rejected.
+        assert!(rebinding_rejection(&req_with(Some("https://evil.example.com"), Some("127.0.0.1:39127"))).is_some());
+        assert!(rebinding_rejection(&req_with(
+            Some("https://abc.trycloudflare.com.evil.com"),
+            Some("abc.trycloudflare.com")
+        ))
+        .is_some());
+        // Non-http(s) origins carry no authority; they fall through to the
+        // bearer check, which rejects them without a token all the same.
+        assert!(rebinding_rejection(&req_with(Some("null"), Some("127.0.0.1:39127"))).is_none());
+    }
 
     #[test]
     fn constant_time_compare() {
