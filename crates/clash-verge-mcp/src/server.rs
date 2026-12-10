@@ -332,6 +332,14 @@ pub struct SharedState {
     pub disabled_tool_groups: Vec<String>,
     /// The latest reversible change, for undo_last_change. Single-level.
     pub(crate) undo: std::sync::Mutex<Option<UndoEntry>>,
+    /// OAuth authorization server state, when oauth_enabled. Management
+    /// tools report unavailable without it.
+    pub oauth: Option<Arc<crate::OAuthServer>>,
+    /// Process start of this server instance (uptime for get_server_status).
+    pub started_at: std::time::Instant,
+    /// Recently active MCP sessions: session id -> last seen (epoch secs),
+    /// for the active-session count in get_server_status.
+    pub sessions: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl SharedState {
@@ -518,6 +526,12 @@ pub(crate) struct DiagnoseDomainRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct RevokeOAuthClientRequest {
+    /// OAuth client_id from list_oauth_clients
+    pub client_id: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct SmartSelectRequest {
     /// Name of the proxy group (e.g. "PROXY")
     pub group: String,
@@ -671,6 +685,48 @@ fn redact_profile_urls(value: &mut serde_json::Value) {
         }
         serde_json::Value::Array(items) => items.iter_mut().for_each(redact_profile_urls),
         _ => {}
+    }
+}
+
+/// Add a computed `subscription` block to each profile item that carries
+/// PrfExtra counters: used/remaining bytes, usage percent, expiry as an
+/// ISO date and low-traffic / expired warnings, so an AI client can answer
+/// "how much subscription traffic is left" without its own arithmetic.
+fn enrich_subscription_info(value: &mut serde_json::Value) {
+    let Some(items) = value.get_mut("items").and_then(|i| i.as_array_mut()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for item in items {
+        let Some(extra) = item.get("extra").cloned() else {
+            continue;
+        };
+        let upload = extra.get("upload").and_then(Value::as_u64).unwrap_or(0);
+        let download = extra.get("download").and_then(Value::as_u64).unwrap_or(0);
+        let total = extra.get("total").and_then(Value::as_u64).unwrap_or(0);
+        let expire = extra.get("expire").and_then(Value::as_u64).unwrap_or(0);
+        let used = upload.saturating_add(download);
+        let mut info = serde_json::Map::new();
+        info.insert("used_bytes".into(), json!(used));
+        if total > 0 {
+            let remaining = total.saturating_sub(used);
+            info.insert("total_bytes".into(), json!(total));
+            info.insert("remaining_bytes".into(), json!(remaining));
+            info.insert("used_percent".into(), json!((used.saturating_mul(100)) / total.max(1)));
+            info.insert("low_traffic".into(), json!(remaining * 10 < total));
+        }
+        if expire > 0 {
+            info.insert("expire_unix".into(), json!(expire));
+            info.insert("expired".into(), json!(expire <= now));
+            if expire > now {
+                info.insert("days_left".into(), json!((expire - now) / 86_400));
+            }
+        }
+        if !info.is_empty() {
+            item["subscription"] = Value::Object(info);
+        }
     }
 }
 
@@ -962,6 +1018,16 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
             let verge = verge_api(state)?;
             let outcome = verge.delete_profile(uid).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
+        PendingAction::RevokeOAuthClient(client_id) => {
+            let oauth = state
+                .oauth
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("OAuth is not enabled on this server"))?;
+            if !oauth.revoke_client(client_id) {
+                anyhow::bail!("unknown OAuth client id {client_id}");
+            }
+            Ok(json!({ "executed": action.describe() }))
         }
         PendingAction::AddCustomRule { rule, position } => {
             let verge = verge_api(state)?;
@@ -1680,6 +1746,7 @@ impl ClashVergeMcp {
         match verge.profiles().await {
             Ok(mut value) => {
                 redact_profile_urls(&mut value);
+                enrich_subscription_info(&mut value);
                 self.state.audit("list_profiles", "{}", "ok", Some("urls redacted"));
                 ok(value)
             }
@@ -2591,6 +2658,82 @@ impl ClashVergeMcp {
     }
 
     #[tool(
+        description = "Server self-check: core reachability, uptime, and how many MCP sessions were active recently. Use it to answer 'is the connection between the AI client and Clash Verge healthy?'",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_server_status(&self) -> Result<CallToolResult, McpError> {
+        let core_ok = self.state.core.version().await.is_ok();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let active_sessions = self.state.sessions.lock().map_or(0, |sessions| {
+            sessions
+                .values()
+                .filter(|seen| now.saturating_sub(**seen) < 900)
+                .count()
+        });
+        let value = json!({
+            "core_reachable": core_ok,
+            "uptime_secs": self.state.started_at.elapsed().as_secs(),
+            "active_sessions_15min": active_sessions,
+            "read_only": self.state.read_only,
+            "require_confirmation": self.state.require_confirmation,
+            "disabled_tool_groups": self.state.disabled_tool_groups,
+            "oauth_enabled": self.state.oauth.is_some(),
+        });
+        self.state.audit("get_server_status", "{}", "ok", None);
+        ok(value)
+    }
+
+    #[tool(
+        description = "List OAuth clients registered on this server (dynamic client registration), with registration time and live token counts",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_oauth_clients(&self) -> Result<CallToolResult, McpError> {
+        let Some(oauth) = &self.state.oauth else {
+            self.state
+                .audit("list_oauth_clients", "{}", "rejected", Some("oauth disabled"));
+            return err("OAuth is not enabled on this server (oauth_enabled: false)");
+        };
+        let clients = oauth.list_clients();
+        let count = clients.as_array().map_or(0, Vec::len);
+        self.state.audit("list_oauth_clients", "{}", "ok", None);
+        ok(json!({ "clients": clients, "count": count }))
+    }
+
+    #[tool(
+        description = "Revoke an OAuth client: removes its registration and invalidates every access and refresh token it holds. The client must re-register and re-authorize to connect again",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn revoke_oauth_client(
+        &self,
+        Parameters(req): Parameters<RevokeOAuthClientRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let args = json!({ "client_id": req.client_id }).to_string();
+        self.gated(
+            "revoke_oauth_client",
+            &args,
+            PendingAction::RevokeOAuthClient(req.client_id),
+        )
+        .await
+    }
+
+    #[tool(
         description = "Execute a destructive action previously registered by a destructive tool, using its single-use confirmation token.",
         annotations(
             read_only_hint = false,
@@ -2739,6 +2882,17 @@ impl ServerHandler for ClashVergeMcp {
                 RequestContextInfo { caller, session_id }
             })
             .unwrap_or_default();
+        // Track the session for the active-session count in get_server_status.
+        if let Some(session_id) = &info.session_id {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if let Ok(mut sessions) = self.state.sessions.lock() {
+                sessions.insert(session_id.clone(), now);
+                // Keep the map bounded: drop sessions idle for over an hour.
+                sessions.retain(|_, seen| now.saturating_sub(*seen) < 3600);
+            }
+        }
         // Per-tool-group permissions from mcp.json: reject the call (with an
         // audited trail) when any group the tool belongs to is disabled.
         if !self.state.disabled_tool_groups.is_empty() {

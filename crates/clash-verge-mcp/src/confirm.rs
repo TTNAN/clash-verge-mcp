@@ -43,6 +43,8 @@ pub enum PendingAction {
     AddCustomRule { rule: String, position: String },
     /// Remove a custom rule from the global Merge profile and apply it.
     DeleteCustomRule(String),
+    /// Revoke a dynamically registered OAuth client and all its tokens.
+    RevokeOAuthClient(String),
 }
 
 impl PendingAction {
@@ -71,6 +73,9 @@ impl PendingAction {
                 format!("add custom rule {rule} at the {position} of the ruleset")
             }
             Self::DeleteCustomRule(rule) => format!("delete custom rule {rule}"),
+            Self::RevokeOAuthClient(client_id) => {
+                format!("revoke OAuth client {client_id} and invalidate all its tokens")
+            }
         }
     }
 }
