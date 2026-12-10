@@ -64,8 +64,6 @@ jobs:
             echo "Using found update logs"
           fi
 
-          UPDATE_LOGS=$(printf '%s\n' "$UPDATE_LOGS" | sed '1{/^## v/d;}')
-
           cat > release.txt << EOF
           ## 这个 Fork 是什么
           
@@ -82,10 +80,6 @@ jobs:
 
           ---
 
-          ## 上游 v${{ env.VERSION }} 更新日志
-
-          $UPDATE_LOGS
-
           ## 下载地址
 
           ### Windows (不再支持Win7)
@@ -94,9 +88,6 @@ jobs:
 
           #### 内置Webview2版(体积较大，仅在企业版系统或无法安装webview2时使用)
           - [64位](${{ env.DOWNLOAD_URL }}/Clash.Verge_${{ env.VERSION }}_x64_fixed_webview2-setup.exe) | [ARM64](${{ env.DOWNLOAD_URL }}/Clash.Verge_${{ env.VERSION }}_arm64_fixed_webview2-setup.exe)
-
-          ### macOS
-          - [Apple M芯片](${{ env.DOWNLOAD_URL }}/Clash.Verge_${{ env.VERSION }}_aarch64.dmg) | [Intel芯片](${{ env.DOWNLOAD_URL }}/Clash.Verge_${{ env.VERSION }}_x64.dmg)
 
           ### Linux
           #### DEB包(Debian系) 使用 apt ./路径 安装
