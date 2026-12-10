@@ -8,7 +8,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-rmcp = { version = "3.12", features = ["transport-streamable-http-server"] }
+rmcp = { version = "3.12", features = ["transport-streamable-http-server", "elicitation"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 tokio = { workspace = true, features = ["net"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }

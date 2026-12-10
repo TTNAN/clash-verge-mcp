@@ -2107,3 +2107,96 @@ async fn oauth_client_management_lists_and_revokes() {
     client.cancel().await.expect("cancel");
     server.stop().await;
 }
+
+/// Test client that advertises elicitation and approves (or declines) every
+/// confirmation dialog, for the in-band destructive-action confirm path.
+#[derive(Clone)]
+struct ElicitClient {
+    approve: bool,
+}
+
+impl rmcp::ClientHandler for ElicitClient {
+    fn get_info(&self) -> rmcp::model::ClientConfig {
+        rmcp::model::ClientConfig::new(
+            rmcp::model::ClientCapabilities::builder().enable_elicitation().build(),
+            rmcp::model::Implementation::new("elicit-test-client", "1.0.0"),
+        )
+    }
+
+    fn create_elicitation(
+        &self,
+        _request: rmcp::model::ElicitRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleClient>,
+    ) -> impl std::future::Future<Output = Result<rmcp::model::ElicitResult, rmcp::ErrorData>> + Send + '_ {
+        let approve = self.approve;
+        async move {
+            if approve {
+                Ok(rmcp::model::ElicitResult::new(rmcp::model::ElicitationAction::Accept)
+                    .with_content(json!({ "confirm": true })))
+            } else {
+                Ok(rmcp::model::ElicitResult::new(rmcp::model::ElicitationAction::Decline))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn elicitation_confirm_executes_and_decline_rejects() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let connect = |addr: std::net::SocketAddr, approve: bool| async move {
+        let config = StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")).auth_header("secret");
+        let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+        ElicitClient { approve }.serve(transport).await.expect("mcp handshake")
+    };
+
+    // Approve path: the destructive action executes with no token round-trip.
+    let core = Arc::new(MockCore::default());
+    let server = start(core.clone(), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let client = connect(server.addr, true).await;
+    let result = client
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections");
+    assert_eq!(
+        result.is_error,
+        Some(false),
+        "approve path failed: {:?}",
+        result.content
+    );
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("elicitation"), "expected elicitation marker: {text}");
+    assert_eq!(
+        core.closed.lock().expect("closed lock").as_slice(),
+        &["*".to_string()],
+        "action should have executed on accept"
+    );
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+
+    // Decline path: rejected, nothing executes, no token offered.
+    let core = Arc::new(MockCore::default());
+    let server = start(core.clone(), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let client = connect(server.addr, false).await;
+    let result = client
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections");
+    assert_eq!(result.is_error, Some(true), "decline must reject the call");
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("declined"), "expected decline reason: {text}");
+    assert!(
+        core.closed.lock().expect("closed lock").is_empty(),
+        "nothing may execute after a decline"
+    );
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
