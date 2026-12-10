@@ -71,6 +71,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "list_custom_rules",
     "add_custom_rule",
     "delete_custom_rule",
+    "diagnose_domain",
+    "smart_select",
+    "undo_last_change",
     "confirm_action",
     "cancel_action",
 ];
@@ -109,6 +112,11 @@ pub struct McpConfig {
     /// rejected. For exposing the server to external or untrusted clients.
     #[serde(default)]
     pub read_only: bool,
+    /// Tool groups to disable entirely: any of "query", "write",
+    /// "destructive", "network". A tool is rejected when any group it
+    /// belongs to (from its MCP annotations) is listed here.
+    #[serde(default)]
+    pub disabled_tool_groups: Vec<String>,
 }
 
 impl Default for McpConfig {
@@ -125,6 +133,7 @@ impl Default for McpConfig {
             confirmation_ttl_secs: 120,
             oauth_enabled: false,
             read_only: false,
+            disabled_tool_groups: Vec::new(),
         }
     }
 }
@@ -273,6 +282,8 @@ pub async fn start(
         require_confirmation: config.require_confirmation,
         confirmation_ttl: std::time::Duration::from_secs(config.confirmation_ttl_secs.max(5)),
         read_only: config.read_only,
+        disabled_tool_groups: config.disabled_tool_groups.clone(),
+        undo: std::sync::Mutex::new(None),
     };
     let shared = Arc::new(shared);
 
