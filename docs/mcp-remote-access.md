@@ -125,6 +125,8 @@ clash-verge-cli --config <应用配置目录>/mcp.json confirm_action '{"token":
 
 写（直接生效）：select_node、switch_mode、set_log_level、save_scene、delete_scene、update_proxy_provider、healthcheck_proxy_provider、update_rule_provider、update_geo、smart_select、undo_last_change。
 
+破坏性操作的确认方式：客户端声明支持 MCP elicitation 时直接在客户端内弹确认；否则返回一次性确认令牌，用 confirm_action 二次确认。
+
 工具分组禁用：`mcp.json` 里 `"disabled_tool_groups": ["destructive"]`（可选 query / write / destructive / network）可整组关闭工具；分组依据各工具的 MCP annotations 自动判定。
 
 写（需 confirm_action 二次确认）：close_all_connections、close_connection、flush_fakeip_cache、flush_dns_cache、restart_core、switch_profile、refresh_profile、apply_scene、set_system_proxy、set_tun_mode、set_mixed_port、import_profile、create_profile、delete_profile、add_custom_rule、delete_custom_rule、revoke_oauth_client。

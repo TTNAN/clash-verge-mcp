@@ -34,12 +34,21 @@ tokio::task_local! {
 
 /// Who is calling and on which MCP session, for audit attribution and for
 /// binding confirmation tokens to the session that minted them.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 struct RequestContextInfo {
     /// `static-token` or `oauth:<client_id>`, from the auth middleware.
     caller: Option<String>,
     /// The `mcp-session-id` header, when the client runs a session.
     session_id: Option<String>,
+    /// The client peer, for in-band confirmation via MCP elicitation.
+    peer: Option<rmcp::service::Peer<rmcp::RoleServer>>,
+}
+
+impl RequestContextInfo {
+    fn with_peer(mut self, peer: rmcp::service::Peer<rmcp::RoleServer>) -> Self {
+        self.peer = Some(peer);
+        self
+    }
 }
 
 fn current_request_context() -> RequestContextInfo {
@@ -744,6 +753,59 @@ fn err(message: impl Into<String>) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::error(vec![ContentBlock::text(message.into())]))
 }
 
+/// Result of an in-band elicitation confirmation attempt.
+enum ElicitOutcome {
+    /// The user accepted in the client UI; execute the action.
+    Approved,
+    /// The user declined or cancelled; do not execute, do not offer a token.
+    Rejected,
+    /// The client could not serve elicitation; fall back to the token flow.
+    Unsupported,
+}
+
+/// Ask the client to confirm a destructive action via MCP elicitation
+/// (form mode, single boolean). Times out after two minutes and reports
+/// Unsupported on any transport/protocol error so the caller can fall back
+/// to the confirmation-token flow.
+async fn elicit_confirmation(peer: &rmcp::service::Peer<rmcp::RoleServer>, action: &PendingAction) -> ElicitOutcome {
+    use rmcp::model::{ElicitRequestParams, ElicitationAction, ElicitationSchema};
+    let Ok(requested_schema) = ElicitationSchema::builder().required_bool("confirm").build() else {
+        return ElicitOutcome::Unsupported;
+    };
+    let params = ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message: format!(
+            "Clash Verge MCP requests a destructive action: {}. Set confirm=true to allow it.",
+            action.describe()
+        ),
+        requested_schema,
+    };
+    let result = peer
+        .create_elicitation_with_timeout(params, Some(std::time::Duration::from_secs(120)))
+        .await;
+    match result {
+        Ok(response) => match response.action {
+            ElicitationAction::Accept => {
+                let confirmed = response
+                    .content
+                    .as_ref()
+                    .and_then(|c| c.get("confirm"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if confirmed {
+                    ElicitOutcome::Approved
+                } else {
+                    ElicitOutcome::Rejected
+                }
+            }
+            ElicitationAction::Decline | ElicitationAction::Cancel => ElicitOutcome::Rejected,
+            // ElicitationAction is non-exhaustive; treat unknown actions as declined.
+            _ => ElicitOutcome::Rejected,
+        },
+        Err(_) => ElicitOutcome::Unsupported,
+    }
+}
+
 /// Map a tool to its permission groups from its annotations: "query" for
 /// read-only tools, "destructive" for destructive ones, "network" for tools
 /// that make the core reach out, and "write" for everything else that
@@ -1221,6 +1283,42 @@ impl ClashVergeMcp {
         })
     }
 
+    /// Attempt in-band confirmation via MCP elicitation. Returns None when
+    /// the client cannot serve elicitation (the caller then falls back to
+    /// the confirmation-token flow).
+    async fn try_elicit_confirmation(
+        &self,
+        tool: &str,
+        args: &str,
+        action: &PendingAction,
+    ) -> Option<Result<CallToolResult, McpError>> {
+        let peer = current_request_context().peer?;
+        let supports = peer
+            .peer_info()
+            .is_some_and(|info| info.capabilities.elicitation.is_some());
+        if !supports {
+            return None;
+        }
+        match elicit_confirmation(&peer, action).await {
+            ElicitOutcome::Approved => Some(match execute_action(&self.state, action).await {
+                Ok(value) => {
+                    self.state.audit(tool, args, "ok", Some("confirmed via elicitation"));
+                    ok(json!({ "ok": true, "result": value, "confirmed": "elicitation" }))
+                }
+                Err(e) => {
+                    self.state.audit(tool, args, "error", Some(&e.to_string()));
+                    Err(internal(tool, e))
+                }
+            }),
+            ElicitOutcome::Rejected => {
+                self.state
+                    .audit(tool, args, "rejected", Some("declined via elicitation"));
+                Some(err(format!("action declined by the user: {}", action.describe())))
+            }
+            ElicitOutcome::Unsupported => None,
+        }
+    }
+
     async fn gated(&self, tool: &str, args: &str, action: PendingAction) -> Result<CallToolResult, McpError> {
         self.state.audit(tool, args, "requested", None);
         if let Err(reason) = self.state.ensure_writable() {
@@ -1239,6 +1337,13 @@ impl ClashVergeMcp {
                     Err(internal(tool, e))
                 }
             };
+        }
+        // In-band confirmation first: when the client advertises elicitation,
+        // ask it directly and execute on accept, instead of the token round-trip.
+        // Any failure (older client, unsupported protocol, transport error)
+        // falls back to the token flow below.
+        if let Some(outcome) = self.try_elicit_confirmation(tool, args, &action).await {
+            return outcome;
         }
         let token = self.state.confirmations.register(
             action.clone(),
@@ -2866,6 +2971,7 @@ impl ServerHandler for ClashVergeMcp {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let peer = context.peer.clone();
         let info = context
             .extensions
             .get::<axum::http::request::Parts>()
@@ -2879,9 +2985,14 @@ impl ServerHandler for ClashVergeMcp {
                     .get("mcp-session-id")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                RequestContextInfo { caller, session_id }
+                RequestContextInfo {
+                    caller,
+                    session_id,
+                    ..Default::default()
+                }
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .with_peer(peer);
         // Track the session for the active-session count in get_server_status.
         if let Some(session_id) = &info.session_id {
             let now = std::time::SystemTime::now()
