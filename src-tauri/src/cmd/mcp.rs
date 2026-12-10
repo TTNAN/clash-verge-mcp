@@ -75,11 +75,11 @@ pub fn get_pending_mcp_confirmations() -> Vec<crate::feat::mcp::McpConfirmReques
 #[specta::specta]
 pub fn respond_mcp_confirmation(window: tauri::WebviewWindow, id: String, approved: bool) -> CmdResult<()> {
     if window.label() != "mcp-confirm" {
-        return Err("only the confirmation window may answer prompts".to_string());
+        return Err("only the confirmation window may answer prompts".into());
     }
     if crate::feat::mcp::answer_pending(&id, approved) {
         Ok(())
     } else {
-        Err("unknown or already answered confirmation id".to_string())
+        Err("unknown or already answered confirmation id".into())
     }
 }

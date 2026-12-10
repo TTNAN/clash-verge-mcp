@@ -835,7 +835,7 @@ impl clash_verge_mcp::HumanConfirmer for NativeConfirmer {
             .insert(request.id.clone(), (view.clone(), tx));
         if let Err(e) = show_confirm_window(&view) {
             confirm_pending().lock().unwrap().remove(&request.id);
-            logging_error!(Type::Setup, "show MCP confirmation window: {e:#}");
+            logging!(error, Type::Setup, "show MCP confirmation window: {e:#}");
             return ConfirmOutcome::Cancelled;
         }
         match rx.await {
