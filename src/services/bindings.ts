@@ -224,7 +224,9 @@ export const commands = {
     }),
   /**  Pending native confirmation prompts; pulled by the confirmation window on load. */
   getPendingMcpConfirmations: () =>
-    __TAURI_INVOKE<McpConfirmRequestView_Serialize[]>('get_pending_mcp_confirmations'),
+    __TAURI_INVOKE<McpConfirmRequestView_Serialize[]>(
+      'get_pending_mcp_confirmations',
+    ),
   /**  Answer a pending confirmation prompt. Only the dedicated confirmation window may call this; each id answers exactly once. */
   respondMcpConfirmation: (id: string, approved: boolean) =>
     __TAURI_INVOKE<null>('respond_mcp_confirmation', { id, approved }),
