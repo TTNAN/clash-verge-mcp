@@ -120,6 +120,26 @@ pub struct McpConfig {
     /// belongs to (from its MCP annotations) is listed here.
     #[serde(default)]
     pub disabled_tool_groups: Vec<String>,
+    /// Refuse destructive actions when the client cannot confirm in-band
+    /// (MCP elicitation): instead of falling back to single-use confirmation
+    /// tokens, the action is rejected outright. For setups where a human
+    /// must approve every destructive call in the client UI.
+    #[serde(default)]
+    pub require_human_confirmation: bool,
+    /// Seconds an in-band elicitation dialog waits for the user before the
+    /// action is rejected as unanswered.
+    #[serde(default = "default_elicitation_timeout_secs")]
+    pub elicitation_timeout_secs: u64,
+    /// Extra Host names (reverse-tunnel domains) the server accepts requests
+    /// for. Loopback hosts are always accepted; anything else is rejected so
+    /// a DNS-rebinding page cannot reach the API under its own domain.
+    /// Entries match by host name; any port is accepted.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+}
+
+const fn default_elicitation_timeout_secs() -> u64 {
+    120
 }
 
 impl Default for McpConfig {
@@ -137,6 +157,9 @@ impl Default for McpConfig {
             oauth_enabled: false,
             read_only: false,
             disabled_tool_groups: Vec::new(),
+            require_human_confirmation: false,
+            elicitation_timeout_secs: default_elicitation_timeout_secs(),
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -292,7 +315,9 @@ pub async fn start(
         confirmation_ttl: std::time::Duration::from_secs(config.confirmation_ttl_secs.max(5)),
         read_only: config.read_only,
         disabled_tool_groups: config.disabled_tool_groups.clone(),
-        undo: std::sync::Mutex::new(None),
+        require_human_confirmation: config.require_human_confirmation,
+        elicitation_timeout: std::time::Duration::from_secs(config.elicitation_timeout_secs.max(1)),
+        undo: std::sync::Mutex::new(std::collections::HashMap::new()),
         oauth: config.oauth_enabled.then(|| Arc::clone(&oauth)),
         started_at: std::time::Instant::now(),
         sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -337,6 +362,17 @@ pub async fn start(
     } else {
         router
     };
+
+    // DNS-rebinding defense on every route: the Host header must be
+    // loopback or a configured `allowed_hosts` entry.
+    let host_guard = auth::HostGuardState {
+        allowed_hosts: config
+            .allowed_hosts
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect(),
+    };
+    let router = router.layer(middleware::from_fn_with_state(host_guard, auth::host_guard));
 
     let listener = tokio::net::TcpListener::bind((bind_ip, config.port))
         .await

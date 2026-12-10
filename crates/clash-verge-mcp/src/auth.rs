@@ -26,6 +26,54 @@ pub(crate) struct AuthState {
     pub oauth: Arc<OAuthServer>,
 }
 
+/// State for the Host whitelist guard.
+#[derive(Clone)]
+pub(crate) struct HostGuardState {
+    /// Reverse-tunnel domains (lowercased) beyond loopback, from `mcp.json`.
+    pub allowed_hosts: Arc<[String]>,
+}
+
+/// The host part of an authority (`host[:port]`, userinfo and brackets
+/// stripped), lowercased by the caller.
+fn host_part(authority: &str) -> &str {
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+}
+
+/// True when `authority` (host[:port]) is loopback or matches an
+/// `allowed_hosts` entry by host name (any port).
+pub(crate) fn host_allowed(authority: &str, allowed_hosts: &[String]) -> bool {
+    if is_loopback_authority(authority) {
+        return true;
+    }
+    let lower = authority.to_ascii_lowercase();
+    let host = host_part(&lower).to_string();
+    allowed_hosts
+        .iter()
+        .any(|entry| host_part(&entry.to_ascii_lowercase()) == host)
+}
+
+/// DNS-rebinding defense: every request must name a Host this server
+/// actually serves — a loopback authority, or a configured `allowed_hosts`
+/// entry (reverse-tunnel domains). A rebound browser page sends its own
+/// domain as Host and gets a 403 before any route runs. Requests without a
+/// Host header (HTTP/1.0-style API clients) pass through to bearer auth.
+pub(crate) async fn host_guard(State(state): State<HostGuardState>, req: Request<Body>, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !host.is_empty() && !host_allowed(host, &state.allowed_hosts) {
+        return (StatusCode::FORBIDDEN, "host not allowed (DNS rebinding protection)").into_response();
+    }
+    next.run(req).await
+}
+
 /// Authenticated caller identity, inserted into request extensions by the
 /// bearer middleware and read by the MCP layer for audit attribution.
 #[derive(Debug, Clone)]
@@ -116,8 +164,26 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, rebinding_rejection};
+    use super::{constant_time_eq, host_allowed, rebinding_rejection};
     use axum::http::Request;
+
+    #[test]
+    fn host_whitelist_accepts_loopback_and_listed_domains() {
+        let allowed = vec!["tunnel.example.com".to_string(), "ABC.trycloudflare.com".to_string()];
+        // Loopback always passes, any port, bracketed IPv6 included.
+        assert!(host_allowed("127.0.0.1:39127", &allowed));
+        assert!(host_allowed("localhost", &allowed));
+        assert!(host_allowed("[::1]:39127", &allowed));
+        // Listed domains pass by host name, case-insensitively, any port.
+        assert!(host_allowed("tunnel.example.com", &allowed));
+        assert!(host_allowed("tunnel.example.com:8443", &allowed));
+        assert!(host_allowed("abc.trycloudflare.com", &allowed));
+        // Anything else is a rebind attempt: rejected.
+        assert!(!host_allowed("evil.example.com", &allowed));
+        assert!(!host_allowed("tunnel.example.com.evil.com", &allowed));
+        assert!(!host_allowed("192.168.1.1", &allowed));
+        assert!(!host_allowed("127.0.0.1.evil.com", &allowed));
+    }
 
     fn req_with(origin: Option<&str>, host: Option<&str>) -> Request<axum::body::Body> {
         let mut builder = Request::builder().method("POST").uri("/mcp");

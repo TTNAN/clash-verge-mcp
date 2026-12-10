@@ -125,8 +125,10 @@ clash-verge-cli --config <应用配置目录>/mcp.json confirm_action '{"token":
 
 写（直接生效）：select_node、switch_mode、set_log_level、save_scene、delete_scene、update_proxy_provider、healthcheck_proxy_provider、update_rule_provider、update_geo、smart_select、undo_last_change。
 
-破坏性操作的确认方式：客户端声明支持 MCP elicitation 时直接在客户端内弹确认；否则返回一次性确认令牌，用 confirm_action 二次确认。
+破坏性操作的确认方式：客户端声明支持 MCP elicitation 时直接在客户端内弹确认；声明了但未实现（或协商的协议版本禁止服务端发请求）时回退到一次性确认令牌，用 confirm_action 二次确认；弹窗超时（默认 120 秒，`elicitation_timeout_secs` 可调）无人应答或弹窗无法弹出时直接拒绝，不发放令牌。`mcp.json` 设 `"require_human_confirmation": true` 时不再提供令牌回退，不支持 elicitation 的客户端一律拒绝破坏性操作。
 
-工具分组禁用：`mcp.json` 里 `"disabled_tool_groups": ["destructive"]`（可选 query / write / destructive / network）可整组关闭工具；分组依据各工具的 MCP annotations 自动判定。
+工具分组禁用：`mcp.json` 里 `"disabled_tool_groups": ["destructive"]`（可选 query / write / destructive / network）可整组关闭工具；分组依据各工具的 MCP annotations 自动判定。被禁分组（以及只读模式下的写工具）同时会从 tools/list 清单中隐藏，避免模型反复尝试。
+
+Host 白名单（DNS 反绑）：服务器只接受 Host 头为回环地址（127.0.0.1 / localhost / [::1]）或 `"allowed_hosts"` 里列出的域名的请求，其余一律 403。走反向隧道（如 Cloudflare Tunnel）时把隧道域名加进 `"allowed_hosts": ["abc.trycloudflare.com"]`（按域名匹配，不限端口）。
 
 写（需 confirm_action 二次确认）：close_all_connections、close_connection、flush_fakeip_cache、flush_dns_cache、restart_core、switch_profile、refresh_profile、apply_scene、set_system_proxy、set_tun_mode、set_mixed_port、import_profile、create_profile、delete_profile、add_custom_rule、delete_custom_rule、revoke_oauth_client。

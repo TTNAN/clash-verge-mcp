@@ -287,12 +287,15 @@ impl ClashVergeMcp {
     }
 }
 
-/// A reversible change captured before it was applied. Single-level: every
-/// new change replaces the previous entry, and destructive confirm-gated
-/// actions never enter the undo slot.
+/// A reversible change captured before it was applied. Single-level per
+/// caller: every new change replaces the caller's previous entry, and
+/// destructive confirm-gated actions never enter the undo slot. `expected`
+/// is the value right after the change; undo refuses to replay when the
+/// live value no longer matches (someone else changed it since).
 pub(crate) struct UndoEntry {
     description: String,
     action: UndoAction,
+    expected: String,
 }
 
 /// The inverse operations undo_last_change knows how to replay.
@@ -336,11 +339,18 @@ pub struct SharedState {
     pub confirmation_ttl: std::time::Duration,
     /// When true every write tool is rejected; only queries are served.
     pub read_only: bool,
+    /// Refuse destructive actions when the client cannot confirm in-band
+    /// (elicitation), instead of issuing single-use confirmation tokens.
+    pub require_human_confirmation: bool,
+    /// How long an elicitation dialog waits for the user before the action
+    /// is rejected as unanswered.
+    pub elicitation_timeout: std::time::Duration,
     /// Tool groups turned off in mcp.json ("query" | "write" | "destructive"
     /// | "network"). A tool is rejected when any of its groups is disabled.
     pub disabled_tool_groups: Vec<String>,
-    /// The latest reversible change, for undo_last_change. Single-level.
-    pub(crate) undo: std::sync::Mutex<Option<UndoEntry>>,
+    /// The latest reversible change per caller, for undo_last_change.
+    /// Keyed by caller identity so one client cannot undo another's change.
+    pub(crate) undo: std::sync::Mutex<std::collections::HashMap<String, UndoEntry>>,
     /// OAuth authorization server state, when oauth_enabled. Management
     /// tools report unavailable without it.
     pub oauth: Option<Arc<crate::OAuthServer>>,
@@ -371,12 +381,32 @@ impl SharedState {
         }
     }
 
-    /// Record the inverse of a change that just succeeded, replacing any
-    /// previous entry. Lock poisoning must never break a tool call.
-    fn register_undo(&self, action: UndoAction) {
+    /// The undo-slot key for the current request: caller identity plus MCP
+    /// session, so one client session cannot undo another session's change.
+    fn undo_key() -> String {
+        let ctx = current_request_context();
+        format!(
+            "{}:{}",
+            ctx.caller.as_deref().unwrap_or("unknown"),
+            ctx.session_id.as_deref().unwrap_or("-")
+        )
+    }
+
+    /// Record the inverse of a change that just succeeded for the current
+    /// caller, replacing their previous entry. `expected` is the value the
+    /// change produced; undo_last_change re-checks it before replaying.
+    /// Lock poisoning must never break a tool call.
+    fn register_undo(&self, action: UndoAction, expected: String) {
         let description = action.describe();
-        if let Ok(mut slot) = self.undo.lock() {
-            *slot = Some(UndoEntry { description, action });
+        if let Ok(mut slots) = self.undo.lock() {
+            slots.insert(
+                Self::undo_key(),
+                UndoEntry {
+                    description,
+                    action,
+                    expected,
+                },
+            );
         }
     }
 
@@ -759,15 +789,23 @@ enum ElicitOutcome {
     Approved,
     /// The user declined or cancelled; do not execute, do not offer a token.
     Rejected,
+    /// The dialog got no answer in time or could not be shown; do not
+    /// execute, do not offer a token (fails closed).
+    Unanswered,
     /// The client could not serve elicitation; fall back to the token flow.
     Unsupported,
 }
 
 /// Ask the client to confirm a destructive action via MCP elicitation
-/// (form mode, single boolean). Times out after two minutes and reports
-/// Unsupported on any transport/protocol error so the caller can fall back
-/// to the confirmation-token flow.
-async fn elicit_confirmation(peer: &rmcp::service::Peer<rmcp::RoleServer>, action: &PendingAction) -> ElicitOutcome {
+/// (form mode, single boolean). Only a capability gap falls back to the
+/// confirmation-token flow: a timeout, a cancelled dialog or any
+/// transport/protocol failure rejects the action (fails closed), because
+/// issuing a token would let the AI confirm on the user's behalf.
+async fn elicit_confirmation(
+    peer: &rmcp::service::Peer<rmcp::RoleServer>,
+    action: &PendingAction,
+    timeout: std::time::Duration,
+) -> ElicitOutcome {
     use rmcp::model::{ElicitRequestParams, ElicitationAction, ElicitationSchema};
     let Ok(requested_schema) = ElicitationSchema::builder().required_bool("confirm").build() else {
         return ElicitOutcome::Unsupported;
@@ -780,9 +818,7 @@ async fn elicit_confirmation(peer: &rmcp::service::Peer<rmcp::RoleServer>, actio
         ),
         requested_schema,
     };
-    let result = peer
-        .create_elicitation_with_timeout(params, Some(std::time::Duration::from_secs(120)))
-        .await;
+    let result = peer.create_elicitation_with_timeout(params, Some(timeout)).await;
     match result {
         Ok(response) => match response.action {
             ElicitationAction::Accept => {
@@ -802,7 +838,16 @@ async fn elicit_confirmation(peer: &rmcp::service::Peer<rmcp::RoleServer>, actio
             // ElicitationAction is non-exhaustive; treat unknown actions as declined.
             _ => ElicitOutcome::Rejected,
         },
-        Err(_) => ElicitOutcome::Unsupported,
+        Err(rmcp::service::ServiceError::Cancelled { .. }) => ElicitOutcome::Rejected,
+        Err(rmcp::service::ServiceError::McpError(ref m)) if m.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND => {
+            // The client advertised elicitation but does not implement it
+            // (or the negotiated protocol version forbids server-initiated
+            // requests, reported the same way): the token flow still works.
+            ElicitOutcome::Unsupported
+        }
+        // Timeout (user never answered), transport failures and anything
+        // unexpected: reject rather than fall back to a token.
+        Err(_) => ElicitOutcome::Unanswered,
     }
 }
 
@@ -848,7 +893,7 @@ async fn execute_set_verge_flag(state: &SharedState, key: &str, enabled: bool) -
             "enable_system_proxy" => UndoAction::SystemProxy(prev),
             _ => UndoAction::TunMode(prev),
         };
-        state.register_undo(action);
+        state.register_undo(action, enabled.to_string());
     }
     Ok(outcome)
 }
@@ -864,9 +909,64 @@ async fn execute_set_mixed_port(state: &SharedState, port: u16) -> Result<serde_
         .and_then(|p| u16::try_from(p).ok());
     let outcome = verge.set_mixed_port(port).await?;
     if let Some(prev) = previous.filter(|prev| *prev != port) {
-        state.register_undo(UndoAction::MixedPort(prev));
+        state.register_undo(UndoAction::MixedPort(prev), port.to_string());
     }
     Ok(outcome)
+}
+
+/// Read the live value an undo entry expects to still be in place. None
+/// when the value cannot be read; the undo is then refused, because
+/// replaying an inverse without verification could clobber an unrelated
+/// change made since.
+async fn current_value_for(state: &SharedState, action: &UndoAction) -> Option<String> {
+    match action {
+        UndoAction::Mode(_) => state
+            .core
+            .base_config()
+            .await
+            .ok()
+            .and_then(|c| c.get("mode")?.as_str().map(str::to_string)),
+        UndoAction::LogLevel(_) => state
+            .core
+            .base_config()
+            .await
+            .ok()
+            .and_then(|c| c.get("log-level")?.as_str().map(str::to_string)),
+        UndoAction::SelectNode { group, .. } => state
+            .core
+            .proxies()
+            .await
+            .ok()
+            .and_then(|p| p.get("proxies")?.get(group)?.get("now")?.as_str().map(str::to_string)),
+        UndoAction::SwitchProfile(_) => state
+            .verge
+            .as_ref()?
+            .profiles()
+            .await
+            .ok()
+            .and_then(|p| p.get("current")?.as_str().map(str::to_string)),
+        UndoAction::SystemProxy(_) => state
+            .verge
+            .as_ref()?
+            .verge_config()
+            .await
+            .ok()
+            .and_then(|c| c.get("enable_system_proxy")?.as_bool().map(|b| b.to_string())),
+        UndoAction::TunMode(_) => state
+            .verge
+            .as_ref()?
+            .verge_config()
+            .await
+            .ok()
+            .and_then(|c| c.get("enable_tun_mode")?.as_bool().map(|b| b.to_string())),
+        UndoAction::MixedPort(_) => state
+            .verge
+            .as_ref()?
+            .verge_config()
+            .await
+            .ok()
+            .and_then(|c| c.get("verge_mixed_port")?.as_u64().map(|p| p.to_string())),
+    }
 }
 
 /// Replay the inverse of the last reversible change (undo_last_change).
@@ -905,8 +1005,11 @@ async fn execute_undo(state: &SharedState, action: &UndoAction) -> Result<serde_
 
 /// The rule types diagnose_domain can evaluate against a bare domain.
 /// Everything else (GEOIP, IP-CIDR, GEOSITE, AND/OR/NOT, ...) needs data the
-/// domain alone does not provide; those rules are counted and skipped.
+/// domain alone does not provide; the walk stops at the first such rule and
+/// the verdict becomes undecidable instead of guessing a later match.
 fn rule_matches_domain(rule_type: &str, payload: &str, domain: &str) -> Option<bool> {
+    let payload = payload.to_ascii_lowercase();
+    let payload = payload.as_str();
     match rule_type.to_ascii_uppercase().replace(['-', '_'], "").as_str() {
         "DOMAIN" => Some(domain == payload),
         "DOMAINSUFFIX" => Some(domain == payload || domain.ends_with(&format!(".{payload}"))),
@@ -914,6 +1017,36 @@ fn rule_matches_domain(rule_type: &str, payload: &str, domain: &str) -> Option<b
         "MATCH" => Some(true),
         _ => None,
     }
+}
+
+/// Expand a region filter keyword into its common aliases (ISO code,
+/// English name, CJK name, flag emoji) so "JP" also matches "日本" nodes.
+/// The keyword itself is always part of the returned set.
+fn expand_region_aliases(keyword: &str) -> Vec<String> {
+    const ALIASES: &[&[&str]] = &[
+        &["jp", "japan", "日本", "🇯🇵"],
+        &["hk", "hong kong", "hongkong", "香港", "🇭🇰"],
+        &["tw", "taiwan", "台湾", "台灣", "🇹🇼"],
+        &["sg", "singapore", "新加坡", "狮城", "獅城", "🇸🇬"],
+        &["us", "usa", "united states", "america", "美国", "美國", "🇺🇸"],
+        &["uk", "gb", "united kingdom", "britain", "英国", "英國", "🇬🇧"],
+        &["kr", "korea", "韩国", "韓國", "🇰🇷"],
+        &["de", "germany", "德国", "德國", "🇩🇪"],
+        &["fr", "france", "法国", "法國", "🇫🇷"],
+        &["in", "india", "印度", "🇮🇳"],
+        &["ca", "canada", "加拿大", "🇨🇦"],
+        &["au", "australia", "澳大利亚", "澳洲", "澳大利亞", "🇦🇺"],
+        &["nl", "netherlands", "荷兰", "荷蘭", "🇳🇱"],
+        &["ru", "russia", "俄罗斯", "俄羅斯", "🇷🇺"],
+        &["tr", "turkey", "türkiye", "土耳其", "🇹🇷"],
+    ];
+    let kw = keyword.to_ascii_lowercase();
+    for set in ALIASES {
+        if set.contains(&kw.as_str()) {
+            return set.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+    vec![kw]
 }
 
 /// Follow a policy through proxy groups to the node that would actually
@@ -1036,7 +1169,7 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
                 .and_then(|p| p.get("current")?.as_str().map(str::to_string));
             let outcome = verge.switch_profile(uid).await?;
             if let Some(prev) = previous.filter(|prev| prev != uid) {
-                state.register_undo(UndoAction::SwitchProfile(prev));
+                state.register_undo(UndoAction::SwitchProfile(prev), uid.clone());
             }
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
@@ -1129,7 +1262,7 @@ async fn guarded_mode_change(state: &SharedState, mode: &str) -> Result<serde_js
     let Some(verge) = &state.verge else {
         let outcome = guarded_patch(&state.core, json!({ "mode": mode })).await?;
         if let Some(old) = old_mode.filter(|old| old != mode) {
-            state.register_undo(UndoAction::Mode(old));
+            state.register_undo(UndoAction::Mode(old), mode.to_string());
         }
         return Ok(outcome);
     };
@@ -1159,7 +1292,7 @@ async fn guarded_mode_change(state: &SharedState, mode: &str) -> Result<serde_js
                 );
             }
             if let Some(old) = old_mode.filter(|old| old != mode) {
-                state.register_undo(UndoAction::Mode(old));
+                state.register_undo(UndoAction::Mode(old), mode.to_string());
             }
             Ok(json!({ "ok": true, "mode": mode, "persisted": true, "rolled_back": false }))
         }
@@ -1299,7 +1432,7 @@ impl ClashVergeMcp {
         if !supports {
             return None;
         }
-        match elicit_confirmation(&peer, action).await {
+        match elicit_confirmation(&peer, action, self.state.elicitation_timeout).await {
             ElicitOutcome::Approved => Some(match execute_action(&self.state, action).await {
                 Ok(value) => {
                     self.state.audit(tool, args, "ok", Some("confirmed via elicitation"));
@@ -1314,6 +1447,18 @@ impl ClashVergeMcp {
                 self.state
                     .audit(tool, args, "rejected", Some("declined via elicitation"));
                 Some(err(format!("action declined by the user: {}", action.describe())))
+            }
+            ElicitOutcome::Unanswered => {
+                self.state.audit(
+                    tool,
+                    args,
+                    "rejected",
+                    Some("confirmation dialog unanswered or unavailable"),
+                );
+                Some(err(format!(
+                    "confirmation dialog got no answer in time (or could not be shown), so the action was NOT executed and no fallback token was issued: {}",
+                    action.describe()
+                )))
             }
             ElicitOutcome::Unsupported => None,
         }
@@ -1339,11 +1484,22 @@ impl ClashVergeMcp {
             };
         }
         // In-band confirmation first: when the client advertises elicitation,
-        // ask it directly and execute on accept, instead of the token round-trip.
-        // Any failure (older client, unsupported protocol, transport error)
-        // falls back to the token flow below.
+        // ask it directly and execute on accept. Only a capability gap falls
+        // back to the token flow below; a decline, a timeout or a transport
+        // failure rejects the action without issuing a token.
         if let Some(outcome) = self.try_elicit_confirmation(tool, args, &action).await {
             return outcome;
+        }
+        if self.state.require_human_confirmation {
+            self.state.audit(
+                tool,
+                args,
+                "rejected",
+                Some("client cannot confirm in-band; require_human_confirmation is on"),
+            );
+            return err(
+                "this server requires in-band human confirmation (require_human_confirmation) and your MCP client does not support elicitation, so the destructive action was refused",
+            );
         }
         let token = self.state.confirmations.register(
             action.clone(),
@@ -1610,10 +1766,13 @@ impl ClashVergeMcp {
         match self.state.core.select_node(group, node).await {
             Ok(()) => {
                 if let Some(prev) = previous.filter(|prev| prev != node) {
-                    self.state.register_undo(UndoAction::SelectNode {
-                        group: group.to_string(),
-                        node: prev,
-                    });
+                    self.state.register_undo(
+                        UndoAction::SelectNode {
+                            group: group.to_string(),
+                            node: prev,
+                        },
+                        node.to_string(),
+                    );
                 }
                 self.state.audit("select_node", &args, "ok", None);
                 ok(json!({ "ok": true, "group": group, "node": node }))
@@ -2264,7 +2423,7 @@ impl ClashVergeMcp {
         match verge.set_log_level(&level).await {
             Ok(()) => {
                 if let Some(prev) = previous.filter(|prev| prev != &level) {
-                    self.state.register_undo(UndoAction::LogLevel(prev));
+                    self.state.register_undo(UndoAction::LogLevel(prev), level.clone());
                 }
                 self.state.audit("set_log_level", &args, "ok", None);
                 ok(json!({ "ok": true, "log_level": level, "persisted": true }))
@@ -2569,32 +2728,54 @@ impl ClashVergeMcp {
                 .and_then(|c| c.get("mode").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_else(|| "unknown".to_string());
 
+            // In global/direct mode the ruleset does not decide routing.
+            let mode_override = match mode.as_str() {
+                "global" => Some("GLOBAL"),
+                "direct" => Some("DIRECT"),
+                _ => None,
+            };
+
             // Walk the ruleset in order; first match wins, like the core.
+            // Stop at the first rule a bare domain cannot decide (RULE-SET,
+            // GEOSITE, GEOIP, logical rules): any later match would be a
+            // guess, so the verdict becomes undecidable instead.
             let rules = core.rules().await.unwrap_or_else(|_| json!({ "rules": [] }));
             let mut matched: Option<(String, String, String)> = None;
-            let mut skipped = 0u32;
-            if let Some(list) = rules.get("rules").and_then(|r| r.as_array()) {
-                for rule in list {
-                    let rule_type = rule.get("type").and_then(Value::as_str).unwrap_or("");
-                    let payload = rule.get("payload").and_then(Value::as_str).unwrap_or("");
-                    let policy = rule.get("proxy").and_then(Value::as_str).unwrap_or("");
-                    match rule_matches_domain(rule_type, payload, &domain) {
-                        Some(true) => {
-                            matched = Some((rule_type.to_string(), payload.to_string(), policy.to_string()));
-                            break;
+            let mut undecidable: Option<(String, String, String)> = None;
+            if mode_override.is_none() {
+                if let Some(list) = rules.get("rules").and_then(|r| r.as_array()) {
+                    for rule in list {
+                        let rule_type = rule.get("type").and_then(Value::as_str).unwrap_or("");
+                        let payload = rule.get("payload").and_then(Value::as_str).unwrap_or("");
+                        let policy = rule.get("proxy").and_then(Value::as_str).unwrap_or("");
+                        match rule_matches_domain(rule_type, payload, &domain) {
+                            Some(true) => {
+                                matched = Some((rule_type.to_string(), payload.to_string(), policy.to_string()));
+                                break;
+                            }
+                            Some(false) => {}
+                            None => {
+                                undecidable = Some((rule_type.to_string(), payload.to_string(), policy.to_string()));
+                                break;
+                            }
                         }
-                        Some(false) => {}
-                        None => skipped += 1,
                     }
                 }
             }
 
-            let (chain, endpoint, policy) = match &matched {
-                Some((_, _, policy)) => {
-                    let (chain, endpoint) = resolve_policy_chain(&core, policy).await;
-                    (chain, endpoint, policy.clone())
+            let (chain, endpoint, policy) = match mode_override {
+                Some("GLOBAL") => {
+                    let (chain, endpoint) = resolve_policy_chain(&core, "GLOBAL").await;
+                    (chain, endpoint, "GLOBAL".to_string())
                 }
-                None => (Vec::new(), String::new(), String::new()),
+                Some(direct) => (vec![direct.to_string()], direct.to_string(), direct.to_string()),
+                None => match &matched {
+                    Some((_, _, policy)) => {
+                        let (chain, endpoint) = resolve_policy_chain(&core, policy).await;
+                        (chain, endpoint, policy.clone())
+                    }
+                    None => (Vec::new(), String::new(), String::new()),
+                },
             };
 
             // Live connections to this domain (by sniffed or requested host).
@@ -2626,16 +2807,38 @@ impl ClashVergeMcp {
                 })
                 .unwrap_or_default();
 
+            let verdict = if mode_override.is_some() {
+                "mode-override"
+            } else if matched.is_some() {
+                "matched"
+            } else if undecidable.is_some() {
+                "undecidable"
+            } else {
+                "no-match"
+            };
+            let note = match verdict {
+                "mode-override" => format!(
+                    "Mode {mode} bypasses the ruleset: all traffic goes to {policy}. Live connections in live_sample show the rule the core actually used, if any."
+                ),
+                "undecidable" => format!(
+                    "Routing cannot be determined from the domain alone: a {rule_type} rule needs data a bare domain does not provide (rule-set/GEOSITE/GEOIP/logical). First match wins, so rules after it were not evaluated. If live traffic exists, live_sample shows the rule the core actually used.",
+                    rule_type = undecidable.as_ref().map_or("unknown", |(t, _, _)| t.as_str())
+                ),
+                "matched" => "Matched the first decidable rule in order. Rules after the match do not apply.".to_string(),
+                _ => "No rule matched the domain. Check the core's final MATCH rule (it may not appear in this list).".to_string(),
+            };
+
             Ok(json!({
                 "domain": domain,
                 "mode": mode,
+                "verdict": verdict,
                 "matched_rule": matched.map(|(t, p, _)| json!({ "type": t, "payload": p, "policy": policy })),
+                "undecidable_rule": undecidable.map(|(t, p, pol)| json!({ "type": t, "payload": p, "policy": pol })),
                 "policy_chain": chain,
                 "endpoint": endpoint,
                 "live_connections": live.len(),
                 "live_sample": live,
-                "unevaluated_rule_types": skipped,
-                "note": "Rule match is evaluated against the domain string only; GEOIP/IP-CIDR/GEOSITE/logical rules need data a bare domain does not provide and were skipped.",
+                "note": note,
             }))
         })
         .await
@@ -2666,6 +2869,31 @@ impl ClashVergeMcp {
         let timeout_ms = req.timeout_ms.unwrap_or(5000);
         let filter = req.filter.map(|f| f.to_ascii_lowercase());
 
+        // Only selector groups take a manual selection; url-test, fallback
+        // and load-balance groups pick nodes automatically.
+        let group_type = self
+            .state
+            .core
+            .proxies()
+            .await
+            .ok()
+            .and_then(|p| p.get("proxies")?.get(group)?.get("type")?.as_str().map(str::to_string));
+        match group_type.as_deref() {
+            Some(t) if t.eq_ignore_ascii_case("selector") => {}
+            Some(t) => {
+                self.state
+                    .audit("smart_select", &args, "rejected", Some("not a selector group"));
+                return err(format!(
+                    "group {group:?} is a {t} group, which picks nodes automatically; smart_select only works on selector groups"
+                ));
+            }
+            None => {
+                self.state
+                    .audit("smart_select", &args, "rejected", Some("unknown group"));
+                return err(format!("group {group:?} not found among the proxies"));
+            }
+        }
+
         let delays = match self.state.core.delay_group(group, &test_url, timeout_ms).await {
             Ok(value) => value,
             Err(e) => {
@@ -2687,7 +2915,11 @@ impl ClashVergeMcp {
             .collect();
         let tested = candidates.len();
         if let Some(keyword) = &filter {
-            candidates.retain(|(node, _)| node.to_ascii_lowercase().contains(keyword));
+            let variants = expand_region_aliases(keyword);
+            candidates.retain(|(node, _)| {
+                let name = node.to_ascii_lowercase();
+                variants.iter().any(|v| name.contains(v.as_str()))
+            });
         }
         candidates.sort_by_key(|(_, ms)| *ms);
         let Some((node, delay_ms)) = candidates.into_iter().next() else {
@@ -2708,10 +2940,13 @@ impl ClashVergeMcp {
         match self.state.core.select_node(group, &node).await {
             Ok(()) => {
                 if let Some(prev) = previous.filter(|prev| prev != &node) {
-                    self.state.register_undo(UndoAction::SelectNode {
-                        group: group.to_string(),
-                        node: prev,
-                    });
+                    self.state.register_undo(
+                        UndoAction::SelectNode {
+                            group: group.to_string(),
+                            node: prev,
+                        },
+                        node.clone(),
+                    );
                 }
                 self.state.audit("smart_select", &args, "ok", None);
                 ok(json!({
@@ -2743,12 +2978,39 @@ impl ClashVergeMcp {
         if let Some(rejection) = self.read_only_rejection("undo_last_change", "{}") {
             return rejection;
         }
-        let entry = self.state.undo.lock().ok().and_then(|mut slot| slot.take());
+        let entry = self
+            .state
+            .undo
+            .lock()
+            .ok()
+            .and_then(|mut slots| slots.remove(&SharedState::undo_key()));
         let Some(entry) = entry else {
             self.state
                 .audit("undo_last_change", "{}", "rejected", Some("nothing to undo"));
             return err("nothing to undo: no reversible change has been made yet");
         };
+        // Refuse to replay an inverse when the value changed since the
+        // original action (another client, or the GUI) — undoing would
+        // clobber that unrelated change.
+        match current_value_for(&self.state, &entry.action).await {
+            Some(current) if current == entry.expected => {}
+            Some(current) => {
+                self.state
+                    .audit("undo_last_change", "{}", "rejected", Some("value changed since"));
+                return err(format!(
+                    "refusing to {}: the live value is {current:?}, not the {:?} this undo recorded; something else changed it since. Set it back explicitly if intended.",
+                    entry.description, entry.expected
+                ));
+            }
+            None => {
+                self.state
+                    .audit("undo_last_change", "{}", "rejected", Some("current value unreadable"));
+                return err(format!(
+                    "refusing to {}: the current value could not be read back, so this undo cannot be verified as safe",
+                    entry.description
+                ));
+            }
+        }
         match execute_undo(&self.state, &entry.action).await {
             Ok(value) => {
                 self.state.audit("undo_last_change", &entry.description, "ok", None);
@@ -3023,6 +3285,33 @@ impl ServerHandler for ClashVergeMcp {
         }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         REQUEST_CONTEXT.scope(info, self.tool_router.call(tcc)).await
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        // Advertise only the tools this server will actually execute:
+        // disabled groups and (in read-only mode) write tools are rejected
+        // at call time, and listing them makes models retry in vain.
+        let mut tools = self.tool_router.list_all();
+        let disabled = &self.state.disabled_tool_groups;
+        if !disabled.is_empty() {
+            tools.retain(|tool| first_disabled_group(disabled, tool).is_none());
+        }
+        if self.state.read_only {
+            tools.retain(|tool| {
+                tool.annotations
+                    .as_ref()
+                    .and_then(|a| a.read_only_hint)
+                    .unwrap_or(false)
+            });
+        }
+        Ok(rmcp::model::ListToolsResult {
+            tools,
+            ..Default::default()
+        })
     }
 
     async fn list_resources(
