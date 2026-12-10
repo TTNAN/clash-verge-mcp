@@ -1,10 +1,20 @@
 import {
   ContentCopyRounded,
+  ListAltRounded,
   RefreshRounded,
   VisibilityOffRounded,
   VisibilityRounded,
 } from '@mui/icons-material'
-import { Box, IconButton, TextField, Typography } from '@mui/material'
+import {
+  Alert,
+  Box,
+  Button,
+  IconButton,
+  MenuItem,
+  Select,
+  TextField,
+  Typography,
+} from '@mui/material'
 import { useLockFn } from 'ahooks'
 import dayjs from 'dayjs'
 import { useEffect, useState } from 'react'
@@ -26,6 +36,76 @@ import { SettingItem, SettingList } from './mods/setting-comp'
 
 const DEFAULT_PORT = 39127
 
+// Grouping of the MCP tool catalog shown in the tools dialog. Mirrors the
+// server-side annotations (docs/mcp-remote-access.md keeps the same list).
+const TOOL_GROUPS: { key: string; tools: string[] }[] = [
+  {
+    key: 'read',
+    tools: [
+      'get_version',
+      'get_proxies',
+      'get_mode',
+      'get_base_config',
+      'get_connections',
+      'get_rules',
+      'get_rule_providers',
+      'get_proxy_providers',
+      'test_group_delay',
+      'sample_traffic',
+      'list_profiles',
+      'get_verge_config',
+      'get_runtime_yaml',
+      'get_runtime_logs',
+      'get_profile_content',
+      'list_scenes',
+      'list_custom_rules',
+      'diagnose_domain',
+      'get_server_status',
+      'list_oauth_clients',
+    ],
+  },
+  {
+    key: 'write',
+    tools: [
+      'select_node',
+      'switch_mode',
+      'set_log_level',
+      'save_scene',
+      'delete_scene',
+      'update_proxy_provider',
+      'healthcheck_proxy_provider',
+      'update_rule_provider',
+      'update_geo',
+      'smart_select',
+      'undo_last_change',
+      'confirm_action',
+      'cancel_action',
+    ],
+  },
+  {
+    key: 'destructive',
+    tools: [
+      'close_all_connections',
+      'close_connection',
+      'flush_fakeip_cache',
+      'flush_dns_cache',
+      'restart_core',
+      'switch_profile',
+      'refresh_profile',
+      'apply_scene',
+      'set_system_proxy',
+      'set_tun_mode',
+      'set_mixed_port',
+      'import_profile',
+      'create_profile',
+      'delete_profile',
+      'add_custom_rule',
+      'delete_custom_rule',
+      'revoke_oauth_client',
+    ],
+  },
+]
+
 interface Props {
   onError: (err: Error) => void
 }
@@ -41,12 +121,15 @@ const SettingMcp = ({ onError }: Props) => {
   const [tokenVisible, setTokenVisible] = useState(false)
   const [confirmRegenerate, setConfirmRegenerate] = useState(false)
   const [portText, setPortText] = useState('')
+  const [toolsOpen, setToolsOpen] = useState(false)
+  const [auditFilter, setAuditFilter] = useState('')
+  const [auditOutcome, setAuditOutcome] = useState('all')
 
   const refresh = useLockFn(async () => {
     try {
       const [nextState, entries] = await Promise.all([
         getMcpState(),
-        getMcpAuditTail(10),
+        getMcpAuditTail(50),
       ])
       setState(nextState)
       setPortText(String(nextState.port))
@@ -115,6 +198,32 @@ const SettingMcp = ({ onError }: Props) => {
     showNotice.success('settings.sections.mcp.feedback.tokenCopied', 1000)
   })
 
+  const onCopyClientConfig = useLockFn(async () => {
+    if (!state) return
+    const addr = state.bind_addr ?? `${state.host}:${state.port}`
+    const config = JSON.stringify(
+      {
+        mcpServers: {
+          'clash-verge': {
+            url: `http://${addr}/mcp`,
+            headers: { Authorization: `Bearer ${state.token}` },
+          },
+        },
+      },
+      null,
+      2,
+    )
+    await navigator.clipboard.writeText(config)
+    showNotice.success('settings.sections.mcp.feedback.configCopied', 1000)
+  })
+
+  const onCopyServerUrl = useLockFn(async () => {
+    if (!state) return
+    const addr = state.bind_addr ?? `${state.host}:${state.port}`
+    await navigator.clipboard.writeText(`http://${addr}/mcp`)
+    showNotice.success('settings.sections.mcp.feedback.urlCopied', 1000)
+  })
+
   const onRegenerateToken = useLockFn(async () => {
     setConfirmRegenerate(false)
     try {
@@ -128,6 +237,9 @@ const SettingMcp = ({ onError }: Props) => {
 
   return (
     <SettingList title={t('settings.sections.mcp.title')}>
+      <Alert severity="warning" sx={{ mx: 2, mb: 1 }}>
+        {t('settings.sections.mcp.banner')}
+      </Alert>
       <SettingItem
         data-setting-target="settings.sections.mcp.toggles.enable"
         label={t('settings.sections.mcp.toggles.enable')}
@@ -302,6 +414,30 @@ const SettingMcp = ({ onError }: Props) => {
       </SettingItem>
 
       <SettingItem
+        data-setting-target="settings.sections.mcp.fields.clientConfig"
+        label={t('settings.sections.mcp.fields.clientConfig')}
+        secondary={t('settings.sections.mcp.fields.clientConfigHint')}
+      >
+        <Button
+          size="small"
+          variant="outlined"
+          startIcon={<ContentCopyRounded fontSize="small" />}
+          onClick={onCopyClientConfig}
+          sx={{ mr: 1 }}
+        >
+          {t('settings.sections.mcp.actions.copyConfig')}
+        </Button>
+        <Button
+          size="small"
+          variant="outlined"
+          startIcon={<ContentCopyRounded fontSize="small" />}
+          onClick={onCopyServerUrl}
+        >
+          {t('settings.sections.mcp.actions.copyUrl')}
+        </Button>
+      </SettingItem>
+
+      <SettingItem
         data-setting-target="settings.sections.mcp.fields.status"
         label={t('settings.sections.mcp.fields.status')}
         secondary={
@@ -328,12 +464,41 @@ const SettingMcp = ({ onError }: Props) => {
         secondary={t('settings.sections.mcp.fields.toolsCount', {
           count: state?.tool_count ?? 0,
         })}
-      />
+      >
+        <IconButton
+          size="small"
+          title={t('settings.sections.mcp.actions.viewTools')}
+          onClick={() => setToolsOpen(true)}
+        >
+          <ListAltRounded fontSize="small" />
+        </IconButton>
+      </SettingItem>
 
       <SettingItem
         data-setting-target="settings.sections.mcp.fields.audit"
         label={t('settings.sections.mcp.fields.audit')}
       >
+        <TextField
+          size="small"
+          sx={{ width: 140, mr: 1 }}
+          placeholder={t('settings.sections.mcp.auditFilter.toolPlaceholder')}
+          value={auditFilter}
+          onChange={(e) => setAuditFilter(e.target.value)}
+        />
+        <Select
+          size="small"
+          sx={{ width: 110, mr: 1 }}
+          value={auditOutcome}
+          onChange={(e) => setAuditOutcome(e.target.value)}
+        >
+          <MenuItem value="all">
+            {t('settings.sections.mcp.auditFilter.outcomeAll')}
+          </MenuItem>
+          <MenuItem value="ok">ok</MenuItem>
+          <MenuItem value="error">error</MenuItem>
+          <MenuItem value="rejected">rejected</MenuItem>
+          <MenuItem value="requested">requested</MenuItem>
+        </Select>
         <IconButton
           size="small"
           title={t('settings.sections.mcp.actions.refresh')}
@@ -352,24 +517,70 @@ const SettingMcp = ({ onError }: Props) => {
         </Typography>
       ) : (
         <Box sx={{ px: 2, pb: 1 }}>
-          {audit.map((entry) => (
-            <Typography
-              key={entry.entryKey}
-              variant="caption"
-              component="div"
-              sx={{
-                fontFamily: 'monospace',
-                color: entry.outcome === 'ok' ? 'text.secondary' : 'error.main',
-              }}
-            >
-              {entry.ts_unix
-                ? dayjs(entry.ts_unix * 1000).format('MM-DD HH:mm:ss')
-                : '--'}{' '}
-              {entry.tool} {entry.outcome}
-            </Typography>
-          ))}
+          {audit
+            .filter(
+              (entry) =>
+                (auditOutcome === 'all' || entry.outcome === auditOutcome) &&
+                (!auditFilter.trim() ||
+                  entry.tool
+                    .toLowerCase()
+                    .includes(auditFilter.trim().toLowerCase())),
+            )
+            .map((entry) => (
+              <Typography
+                key={entry.entryKey}
+                variant="caption"
+                component="div"
+                sx={{
+                  fontFamily: 'monospace',
+                  color:
+                    entry.outcome === 'ok' ? 'text.secondary' : 'error.main',
+                }}
+              >
+                {entry.ts_unix
+                  ? dayjs(entry.ts_unix * 1000).format('MM-DD HH:mm:ss')
+                  : '--'}{' '}
+                {entry.tool} {entry.outcome}
+              </Typography>
+            ))}
         </Box>
       )}
+      <BaseDialog
+        title={t('settings.sections.mcp.toolsDialog.title')}
+        open={toolsOpen}
+        cancelBtn={t('shared.actions.close')}
+        contentSx={{ width: { xs: 320, sm: 480 }, userSelect: 'text' }}
+        onCancel={() => setToolsOpen(false)}
+        onClose={() => setToolsOpen(false)}
+      >
+        {TOOL_GROUPS.map((group) => {
+          const present = group.tools.filter((name) =>
+            (state?.tools ?? []).includes(name),
+          )
+          if (present.length === 0) return null
+          const groupLabel =
+            group.key === 'read'
+              ? t('settings.sections.mcp.toolsDialog.group.read')
+              : group.key === 'write'
+                ? t('settings.sections.mcp.toolsDialog.group.write')
+                : t('settings.sections.mcp.toolsDialog.group.destructive')
+          return (
+            <Box key={group.key} sx={{ mb: 1.5 }}>
+              <Typography variant="subtitle2" sx={{ mb: 0.5 }}>
+                {groupLabel} ({present.length})
+              </Typography>
+              <Typography
+                variant="caption"
+                component="div"
+                color="text.secondary"
+                sx={{ fontFamily: 'monospace', lineHeight: 1.8 }}
+              >
+                {present.join('、')}
+              </Typography>
+            </Box>
+          )
+        })}
+      </BaseDialog>
       <BaseDialog
         title={t('settings.sections.mcp.confirmRegenerate.title')}
         open={confirmRegenerate}

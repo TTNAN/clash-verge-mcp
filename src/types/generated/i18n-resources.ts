@@ -1425,24 +1425,36 @@ export interface TranslationResources {
         mcp: {
           actions: {
             copy: string
+            copyConfig: string
+            copyUrl: string
             hide: string
             refresh: string
             regenerate: string
             show: string
+            viewTools: string
           }
+          auditFilter: {
+            outcomeAll: string
+            toolPlaceholder: string
+          }
+          banner: string
           confirmRegenerate: {
             message: string
             title: string
           }
           feedback: {
+            configCopied: string
             invalidPort: string
             tokenCopied: string
             tokenRegenerated: string
             updated: string
+            urlCopied: string
           }
           fields: {
             audit: string
             auditEmpty: string
+            clientConfig: string
+            clientConfigHint: string
             port: string
             portHint: string
             status: string
@@ -1463,6 +1475,14 @@ export interface TranslationResources {
             oauthHint: string
             readOnly: string
             readOnlyHint: string
+          }
+          toolsDialog: {
+            group: {
+              destructive: string
+              read: string
+              write: string
+            }
+            title: string
           }
         }
         proxyControl: {

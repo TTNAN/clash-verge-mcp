@@ -172,7 +172,9 @@
         "tools": "可用工具",
         "toolsCount": "{{count}} 个工具",
         "audit": "最近调用记录",
-        "auditEmpty": "暂无调用记录"
+        "auditEmpty": "暂无调用记录",
+        "clientConfig": "客户端配置",
+        "clientConfigHint": "一键复制 MCP 客户端配置（含当前地址与令牌）；ChatGPT 连接器请复制连接地址并开启 OAuth"
       },
       "statuses": {
         "listening": "监听中：{{addr}}",
@@ -183,17 +185,35 @@
         "show": "显示令牌",
         "hide": "隐藏令牌",
         "regenerate": "重新生成令牌",
-        "refresh": "刷新"
+        "refresh": "刷新",
+        "copyConfig": "复制 JSON 配置",
+        "copyUrl": "复制连接地址",
+        "viewTools": "查看工具清单"
       },
       "feedback": {
         "updated": "MCP 设置已更新",
         "invalidPort": "端口无效（1-65535）",
         "tokenCopied": "令牌已复制",
-        "tokenRegenerated": "令牌已重新生成，请同步更新 MCP 客户端配置"
+        "tokenRegenerated": "令牌已重新生成，请同步更新 MCP 客户端配置",
+        "configCopied": "客户端配置已复制",
+        "urlCopied": "连接地址已复制"
       },
       "confirmRegenerate": {
         "title": "确认重新生成令牌",
         "message": "这将立即使当前 MCP 令牌和所有 OAuth 令牌失效。所有已连接的 MCP 客户端都必须使用新令牌重新配置。"
+      },
+      "banner": "AI 客户端可通过 MCP 查询并修改你的代理配置。仅接入你信任的客户端；不信任的客户端请开启只读模式，并保持\"写操作需确认\"打开。",
+      "toolsDialog": {
+        "title": "MCP 工具清单",
+        "group": {
+          "read": "查询（只读）",
+          "write": "写入（直接生效）",
+          "destructive": "破坏性（需确认）"
+        }
+      },
+      "auditFilter": {
+        "toolPlaceholder": "按工具名过滤",
+        "outcomeAll": "全部结果"
       }
     }
   },

@@ -172,7 +172,9 @@
         "tools": "可用工具",
         "toolsCount": "{{count}} 個工具",
         "audit": "最近呼叫記錄",
-        "auditEmpty": "暫無呼叫記錄"
+        "auditEmpty": "暫無呼叫記錄",
+        "clientConfig": "用戶端設定",
+        "clientConfigHint": "一鍵複製 MCP 用戶端設定（含目前位址與權杖）；ChatGPT 連接器請複製連接位址並開啟 OAuth"
       },
       "statuses": {
         "listening": "監聽中：{{addr}}",
@@ -183,17 +185,35 @@
         "show": "顯示權杖",
         "hide": "隱藏權杖",
         "regenerate": "重新產生權杖",
-        "refresh": "重新整理"
+        "refresh": "重新整理",
+        "copyConfig": "複製 JSON 設定",
+        "copyUrl": "複製連接位址",
+        "viewTools": "檢視工具清單"
       },
       "feedback": {
         "updated": "MCP 設定已更新",
         "invalidPort": "監聽埠無效（1-65535）",
         "tokenCopied": "權杖已複製",
-        "tokenRegenerated": "權杖已重新產生，請同步更新 MCP 用戶端設定"
+        "tokenRegenerated": "權杖已重新產生，請同步更新 MCP 用戶端設定",
+        "configCopied": "用戶端設定已複製",
+        "urlCopied": "連接位址已複製"
       },
       "confirmRegenerate": {
         "title": "確認重新產生權杖",
         "message": "這將立即使目前 MCP 權杖和所有 OAuth 權杖失效。所有已連線的 MCP 用戶端都必須使用新權杖重新設定。"
+      },
+      "banner": "AI 用戶端可透過 MCP 查詢並修改你的代理設定。僅接入你信任的用戶端；不信任的用戶端請開啟唯讀模式，並保持「寫入需確認」開啟。",
+      "toolsDialog": {
+        "title": "MCP 工具清單",
+        "group": {
+          "read": "查詢（唯讀）",
+          "write": "寫入（立即生效）",
+          "destructive": "破壞性（需確認）"
+        }
+      },
+      "auditFilter": {
+        "toolPlaceholder": "按工具名過濾",
+        "outcomeAll": "全部結果"
       }
     }
   },

@@ -172,7 +172,9 @@
         "tools": "Available Tools",
         "toolsCount": "{{count}} tools",
         "audit": "Recent Activity",
-        "auditEmpty": "No calls recorded yet"
+        "auditEmpty": "No calls recorded yet",
+        "clientConfig": "Client Config",
+        "clientConfigHint": "Copy a ready-made MCP client config (current address and token); for ChatGPT connectors copy the server URL and enable OAuth"
       },
       "statuses": {
         "listening": "Listening at {{addr}}",
@@ -183,17 +185,35 @@
         "show": "Show token",
         "hide": "Hide token",
         "regenerate": "Regenerate token",
-        "refresh": "Refresh"
+        "refresh": "Refresh",
+        "copyConfig": "Copy JSON config",
+        "copyUrl": "Copy server URL",
+        "viewTools": "View tool catalog"
       },
       "feedback": {
         "updated": "MCP settings updated",
         "invalidPort": "Invalid port (1-65535)",
         "tokenCopied": "Token copied",
-        "tokenRegenerated": "Token regenerated; update your MCP client config"
+        "tokenRegenerated": "Token regenerated; update your MCP client config",
+        "configCopied": "Client config copied",
+        "urlCopied": "Server URL copied"
       },
       "confirmRegenerate": {
         "title": "Confirm token regeneration",
         "message": "This immediately invalidates the current MCP token and all OAuth tokens. Every connected MCP client must be reconfigured with the new token."
+      },
+      "banner": "AI clients can read and change your proxy configuration over MCP. Only connect clients you trust; enable read-only mode for untrusted ones and keep write confirmation on.",
+      "toolsDialog": {
+        "title": "MCP Tool Catalog",
+        "group": {
+          "read": "Query (read-only)",
+          "write": "Write (immediate)",
+          "destructive": "Destructive (needs confirmation)"
+        }
+      },
+      "auditFilter": {
+        "toolPlaceholder": "Filter by tool",
+        "outcomeAll": "All outcomes"
       }
     }
   },
