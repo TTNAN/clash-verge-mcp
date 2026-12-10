@@ -71,7 +71,7 @@
 1. Settings → Connectors → Add custom connector。
 2. URL 填 `https://<隧道域名>/mcp`。
 3. 登录方式选 **API key / 请求头**：header 名 `Authorization`，值 `Bearer <令牌>`（在应用的"设置 → MCP 服务器"里复制）。
-4. 保存后点 Connect 即可使用 44 个工具。
+4. 保存后点 Connect 即可使用 47 个工具。
 
 ### ChatGPT ✅ 支持（OAuth 2.1）
 
@@ -83,7 +83,7 @@
 2. ChatGPT 网页版：头像 → Settings → Apps（或 Connectors）→ Advanced / Developer → **Add custom MCP server**。
 3. URL 填 `https://<隧道域名>/mcp`，认证方式选 **OAuth**。
 4. ChatGPT 会自动发现 `/.well-known/oauth-authorization-server`，动态注册客户端，然后弹出本服务器的授权页 —— 粘贴应用里"设置 → MCP 服务器"中的本地令牌，点 Approve。
-5. 授权完成后连接器即挂载全部 44 个工具。令牌可随时在应用设置里重新生成，重新生成后 ChatGPT 侧重新走一次授权即可。
+5. 授权完成后连接器即挂载全部 47 个工具。令牌可随时在应用设置里重新生成，重新生成后 ChatGPT 侧重新走一次授权即可。
 
 安全要点：OAuth 访问令牌 1 小时过期、刷新令牌 30 天且每次使用即轮换；授权码一次性、10 分钟有效；授权页必须粘贴本地静态令牌才能批准，表单带一次性 CSRF 令牌并校验回环 Origin，网页无法跨站伪造授权。重新生成本地令牌会同时吊销所有 OAuth 令牌。强烈建议叠加 Cloudflare WAF IP 白名单（见上节）。
 
@@ -121,8 +121,10 @@ clash-verge-cli --config <应用配置目录>/mcp.json confirm_action '{"token":
 
 ## 工具一览
 
-读：get_version、get_proxies、get_mode、get_base_config、get_connections、get_rules、get_rule_providers、get_proxy_providers、test_group_delay、sample_traffic、list_profiles、get_verge_config、get_runtime_yaml、get_runtime_logs、get_profile_content、list_scenes、list_custom_rules。
+读：get_version、get_proxies、get_mode、get_base_config、get_connections、get_rules、get_rule_providers、get_proxy_providers、test_group_delay、sample_traffic、list_profiles、get_verge_config、get_runtime_yaml、get_runtime_logs、get_profile_content、list_scenes、list_custom_rules、diagnose_domain。
 
-写（直接生效）：select_node、switch_mode、set_log_level、save_scene、delete_scene、update_proxy_provider、healthcheck_proxy_provider、update_rule_provider、update_geo。
+写（直接生效）：select_node、switch_mode、set_log_level、save_scene、delete_scene、update_proxy_provider、healthcheck_proxy_provider、update_rule_provider、update_geo、smart_select、undo_last_change。
+
+工具分组禁用：`mcp.json` 里 `"disabled_tool_groups": ["destructive"]`（可选 query / write / destructive / network）可整组关闭工具；分组依据各工具的 MCP annotations 自动判定。
 
 写（需 confirm_action 二次确认）：close_all_connections、close_connection、flush_fakeip_cache、flush_dns_cache、restart_core、switch_profile、refresh_profile、apply_scene、set_system_proxy、set_tun_mode、set_mixed_port、import_profile、create_profile、delete_profile、add_custom_rule、delete_custom_rule。

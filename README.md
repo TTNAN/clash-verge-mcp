@@ -23,14 +23,17 @@
 
 - **44 个 MCP 工具**：节点与策略组管理、延迟测试、连接与流量查看、规则/规则集查询、运行模式切换（与 GUI 状态同步）、内核日志级别在线修改、自定义规则增删（写入全局 Merge 配置并自动校验应用）、系统代理与 TUN 开关、端口设置、订阅的查看/新增/导入/更新/切换/删除、配置场景（scenes）的保存与一键切换等；附带独立命令行工具 clash-verge-cli，无需 AI 客户端也能调用全部能力。
 - **MCP 设置页**：应用内"设置 → MCP 服务器"一键启停、修改端口、查看/重新生成令牌、开关 OAuth / 写确认 / 只读模式、查看最近调用审计记录。
-- **MCP Resources 与 Prompts**：客户端可直接订阅 `clash-verge://state`、`clash-verge://rules`、`clash-verge://scenes` 三个只读资源；内置"网络诊断"与"延迟选点"两个提示词模板，一键发起完整排障/选点流程。
+- **MCP Resources 与 Prompts**：客户端可直接订阅 `clash-verge://state`、`clash-verge://rules`、`clash-verge://scenes` 三个只读资源；内置"网络诊断""延迟选点"两个英文模板及"订阅体检""规则编写助手"两个中文模板，一键发起完整排障/选点/订阅检查/规则编写流程。
 - **只读模式**：`mcp.json` 设 `"read_only": true`（或设置页开关）后仅查询类工具可用，所有写入一律拒绝（延迟测试也会拒绝，因为它会让内核请求任意 URL），适合暴露给不完全信任的客户端。
+- **工具分组开关**：`mcp.json` 设 `"disabled_tool_groups": ["query", "write", "destructive", "network"]` 中任意几项，可整组禁用对应工具（依据每个工具的 MCP annotations 自动归类），被拒调用同样写入审计日志。
+- **域名诊断与智能选点**：`diagnose_domain` 回答"某个网站为什么走/不走代理"——命中哪条规则、落到哪个策略和节点、是否有活跃连接；`smart_select` 实测策略组全节点延迟并自动切到最快可用节点（可按名称关键词先过滤）；`undo_last_change` 一键撤销最近一次可逆改动（切模式/选点/换订阅/日志级别/系统代理/TUN/混合端口）。
+- **中文提示词模板**：内置"订阅体检"（subscription-health-check）与"规则编写助手"（custom-rule-writer）两个中文 prompts，客户端一键发起完整的订阅检查或自定义规则编写流程。
 - **OAuth 2.1 授权服务器**（默认关闭，`mcp.json` 中 `oauth_enabled: true` 开启）：动态客户端注册（RFC 7591）、授权码 + PKCE S256、刷新令牌轮换（RFC 6749/7636），让 ChatGPT 工作区等只支持 OAuth 的云端客户端也能接入。
 - **安全层**：
   - 只监听 `127.0.0.1`，且代码强制校验，无法绑定到公网地址；
   - 所有请求必须携带 Bearer 令牌（或 OAuth 访问令牌）；
   - `/mcp` 校验 Origin（回环或与 Host 同源才放行），符合 MCP 规范的 DNS rebinding 防护；
-  - 44 个工具全部携带 MCP annotations（readOnlyHint / destructiveHint / idempotentHint / openWorldHint），支持的客户端可据此对写操作自动弹审批；
+  - 47 个工具全部携带 MCP annotations（readOnlyHint / destructiveHint / idempotentHint / openWorldHint），支持的客户端可据此对写操作自动弹审批；
   - 破坏性操作（删除订阅、切换场景等）需要一次性确认令牌二次确认；确认令牌绑定签发它的 MCP 会话，别的会话拿到也用不了；
   - OAuth 授权页三重防护：批准前必须输入本地静态令牌（常量时间比较）、表单携带一次性 CSRF 令牌、Origin 必须与本服务器同源（回环直连或隧道域名 + X-Forwarded-Proto 均可）；注册端点仅接受 https 或本机回环的 redirect_uri，网页无法跨站伪造授权；
   - 配置写入先验证补丁真正生效，失败只回滚改动过的键；模式切换经应用统一入口，与 GUI、托盘、配置文件实时一致；

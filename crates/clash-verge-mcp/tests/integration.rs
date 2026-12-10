@@ -6,12 +6,23 @@ use anyhow::Result;
 use clash_verge_mcp::{start, CoreApi, McpConfig, VergeApi};
 use serde_json::{json, Value};
 
-#[derive(Default)]
 struct MockCore {
     mode: Arc<Mutex<String>>,
     fail_health_check: Mutex<bool>,
     closed: Mutex<Vec<String>>,
     selected: Mutex<Vec<(String, String)>>,
+}
+
+impl Default for MockCore {
+    fn default() -> Self {
+        Self {
+            // The real core always has a mode; default to "rule".
+            mode: Arc::new(Mutex::new("rule".to_string())),
+            fail_health_check: Mutex::new(false),
+            closed: Mutex::new(Vec::new()),
+            selected: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -43,11 +54,24 @@ impl CoreApi for MockCore {
     }
 
     async fn connections(&self) -> Result<Value> {
-        Ok(json!({ "connections": [], "downloadTotal": 0, "uploadTotal": 0 }))
+        Ok(json!({ "connections": [
+            {
+                "id": "conn-1",
+                "chains": ["node-b", "Proxy"],
+                "rule": "DomainSuffix",
+                "ruleChain": "",
+                "metadata": { "host": "www.google.com", "destinationPort": "443" }
+            }
+        ], "downloadTotal": 0, "uploadTotal": 0 }))
     }
 
     async fn rules(&self) -> Result<Value> {
-        Ok(json!({ "rules": [{ "type": "MATCH", "payload": "", "proxy": "DIRECT" }] }))
+        Ok(json!({ "rules": [
+            { "type": "DomainSuffix", "payload": "google.com", "proxy": "Proxy" },
+            { "type": "DomainKeyword", "payload": "example", "proxy": "DIRECT" },
+            { "type": "GeoIP", "payload": "CN", "proxy": "DIRECT" },
+            { "type": "Match", "payload": "", "proxy": "DIRECT" }
+        ] }))
     }
 
     async fn rule_providers(&self) -> Result<Value> {
@@ -58,8 +82,9 @@ impl CoreApi for MockCore {
         Ok(json!({ "providers": {} }))
     }
 
-    async fn delay_group(&self, group: &str, _test_url: &str, _timeout_ms: u32) -> Result<Value> {
-        Ok(json!({ group: { "node-a": 42 } }))
+    async fn delay_group(&self, _group: &str, _test_url: &str, _timeout_ms: u32) -> Result<Value> {
+        // Flat node -> ms map, the shape the real core returns.
+        Ok(json!({ "node-a": 120, "node-b": 42, "dead-node": 0 }))
     }
 
     async fn select_node(&self, group: &str, node: &str) -> Result<()> {
@@ -289,6 +314,7 @@ fn mock_config(token: &str) -> McpConfig {
         ))),
         oauth_enabled: true,
         read_only: false,
+        disabled_tool_groups: Vec::new(),
     }
 }
 
@@ -393,7 +419,7 @@ async fn tools_roundtrip_over_mcp() {
 
     for (name, expect) in [
         ("get_connections", "connections"),
-        ("get_rules", "MATCH"),
+        ("get_rules", "Match"),
         ("get_rule_providers", "providers"),
         ("get_proxy_providers", "providers"),
     ] {
@@ -1548,7 +1574,7 @@ async fn tools_carry_annotation_hints() {
     let client = ().serve(transport).await.expect("mcp handshake");
 
     let tools = client.list_all_tools().await.expect("list tools");
-    assert_eq!(tools.len(), 44, "every registered tool is listed");
+    assert_eq!(tools.len(), 47, "every registered tool is listed");
 
     let hint = |name: &str| {
         tools
@@ -1690,4 +1716,203 @@ async fn audit_log_records_caller_and_session() {
         "session recorded: {line}"
     );
     std::fs::remove_dir_all(&audit_dir).ok();
+}
+
+#[tokio::test]
+async fn diagnose_domain_matches_rule_and_policy() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let server = start(Arc::new(MockCore::default()), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("diagnose_domain").with_arguments(
+                json!({ "domain": "https://www.google.com/search" })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("diagnose_domain");
+    assert_eq!(result.is_error, Some(false), "diagnose failed: {:?}", result.content);
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("google.com"), "missing rule payload: {text}");
+    assert!(text.contains("node-a"), "missing resolved endpoint: {text}");
+    assert!(text.contains("conn-1"), "missing live connection: {text}");
+
+    // A domain no rule matches falls through to MATCH -> DIRECT.
+    let plain = client
+        .call_tool(
+            CallToolRequestParams::new("diagnose_domain").with_arguments(
+                json!({ "domain": "nothing.invalid" })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("diagnose_domain miss");
+    let text = format!("{:?}", plain.content);
+    assert!(text.contains("Match"), "expected Match fallthrough: {text}");
+    assert!(text.contains("DIRECT"), "expected DIRECT policy: {text}");
+
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn smart_select_picks_fastest_living_node() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let core = Arc::new(MockCore::default());
+    let server = start(core.clone(), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("smart_select")
+                .with_arguments(json!({ "group": "Proxy" }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("smart_select");
+    assert_eq!(
+        result.is_error,
+        Some(false),
+        "smart_select failed: {:?}",
+        result.content
+    );
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("node-b"), "expected fastest node: {text}");
+    assert!(text.contains("42"), "expected delay: {text}");
+    assert_eq!(
+        core.selected.lock().expect("selected lock").last(),
+        Some(&("Proxy".to_string(), "node-b".to_string())),
+        "group should have been switched to node-b"
+    );
+
+    // Keyword filter that matches nothing must fail without switching.
+    let filtered = client
+        .call_tool(
+            CallToolRequestParams::new("smart_select").with_arguments(
+                json!({ "group": "Proxy", "filter": "zz-nope" })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("smart_select filter");
+    assert_eq!(filtered.is_error, Some(true), "empty filter result must error");
+
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn undo_last_change_reverts_and_rejects_empty_slot() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let core = Arc::new(MockCore::default());
+    let server = start(core.clone(), None, mock_config("secret"), None)
+        .await
+        .expect("start");
+    let config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    // Empty undo slot is a clean rejection, not an error.
+    let empty = client
+        .call_tool(CallToolRequestParams::new("undo_last_change"))
+        .await
+        .expect("undo empty");
+    assert_eq!(empty.is_error, Some(true), "empty undo slot must be rejected");
+
+    client
+        .call_tool(
+            CallToolRequestParams::new("switch_mode")
+                .with_arguments(json!({ "mode": "global" }).as_object().expect("object").clone()),
+        )
+        .await
+        .expect("switch_mode");
+
+    let undone = client
+        .call_tool(CallToolRequestParams::new("undo_last_change"))
+        .await
+        .expect("undo");
+    assert_eq!(undone.is_error, Some(false), "undo failed: {:?}", undone.content);
+    let text = format!("{:?}", undone.content);
+    assert!(
+        text.contains("mode to rule"),
+        "undo description should name the change: {text}"
+    );
+    assert_eq!(
+        core.mode.lock().expect("mode lock").as_str(),
+        "rule",
+        "mode should revert to the previous value"
+    );
+
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn disabled_tool_groups_reject_mapped_tools() {
+    use rmcp::{
+        model::CallToolRequestParams,
+        transport::{streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport},
+        ServiceExt as _,
+    };
+
+    let mut config = mock_config("secret");
+    config.disabled_tool_groups = vec!["destructive".to_string()];
+    let server = start(Arc::new(MockCore::default()), None, config, None)
+        .await
+        .expect("start");
+    let http_config =
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.addr)).auth_header("secret");
+    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), http_config);
+    let client = ().serve(transport).await.expect("mcp handshake");
+
+    let blocked = client
+        .call_tool(CallToolRequestParams::new("close_all_connections"))
+        .await
+        .expect("close_all_connections call");
+    assert_eq!(blocked.is_error, Some(true), "destructive tool must be rejected");
+    let text = format!("{:?}", blocked.content);
+    assert!(text.contains("disabled"), "rejection should name the cause: {text}");
+
+    // A read-only tool is not in the destructive group and still works.
+    let allowed = client
+        .call_tool(CallToolRequestParams::new("get_version"))
+        .await
+        .expect("get_version");
+    assert_eq!(allowed.is_error, Some(false), "query tool must stay available");
+
+    client.cancel().await.expect("cancel");
+    server.stop().await;
 }

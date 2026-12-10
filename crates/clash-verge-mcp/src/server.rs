@@ -20,7 +20,7 @@ use rmcp::{
     },
     schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::{AuditLog, ConfirmationStore, CoreApi, PendingAction, TakeOutcome, VergeApi};
 
@@ -278,6 +278,41 @@ impl ClashVergeMcp {
     }
 }
 
+/// A reversible change captured before it was applied. Single-level: every
+/// new change replaces the previous entry, and destructive confirm-gated
+/// actions never enter the undo slot.
+pub(crate) struct UndoEntry {
+    description: String,
+    action: UndoAction,
+}
+
+/// The inverse operations undo_last_change knows how to replay.
+pub(crate) enum UndoAction {
+    Mode(String),
+    LogLevel(String),
+    SelectNode { group: String, node: String },
+    SwitchProfile(String),
+    SystemProxy(bool),
+    TunMode(bool),
+    MixedPort(u16),
+}
+
+impl UndoAction {
+    fn describe(&self) -> String {
+        match self {
+            Self::Mode(mode) => format!("restore the outbound mode to {mode}"),
+            Self::LogLevel(level) => format!("restore the log level to {level}"),
+            Self::SelectNode { group, node } => format!("re-select node {node} in group {group}"),
+            Self::SwitchProfile(uid) => format!("switch the active profile back to {uid}"),
+            Self::SystemProxy(enabled) => {
+                format!("{} the OS system proxy", if *enabled { "enable" } else { "disable" })
+            }
+            Self::TunMode(enabled) => format!("{} TUN mode", if *enabled { "enable" } else { "disable" }),
+            Self::MixedPort(port) => format!("restore the mixed proxy port to {port}"),
+        }
+    }
+}
+
 /// State shared by every MCP session on this server.
 pub struct SharedState {
     pub core: Arc<dyn CoreApi>,
@@ -292,6 +327,11 @@ pub struct SharedState {
     pub confirmation_ttl: std::time::Duration,
     /// When true every write tool is rejected; only queries are served.
     pub read_only: bool,
+    /// Tool groups turned off in mcp.json ("query" | "write" | "destructive"
+    /// | "network"). A tool is rejected when any of its groups is disabled.
+    pub disabled_tool_groups: Vec<String>,
+    /// The latest reversible change, for undo_last_change. Single-level.
+    pub(crate) undo: std::sync::Mutex<Option<UndoEntry>>,
 }
 
 impl SharedState {
@@ -311,6 +351,15 @@ impl SharedState {
                 ctx.caller.as_deref(),
                 ctx.session_id.as_deref(),
             );
+        }
+    }
+
+    /// Record the inverse of a change that just succeeded, replacing any
+    /// previous entry. Lock poisoning must never break a tool call.
+    fn register_undo(&self, action: UndoAction) {
+        let description = action.describe();
+        if let Ok(mut slot) = self.undo.lock() {
+            *slot = Some(UndoEntry { description, action });
         }
     }
 
@@ -460,6 +509,27 @@ pub(crate) struct CustomRuleRequest {
 pub(crate) struct DeleteCustomRuleRequest {
     /// Exact rule line to remove, e.g. "DOMAIN-SUFFIX,example.com,DIRECT"
     pub rule: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct DiagnoseDomainRequest {
+    /// Domain or host to diagnose, e.g. "google.com" (a pasted URL is trimmed to its host)
+    pub domain: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct SmartSelectRequest {
+    /// Name of the proxy group (e.g. "PROXY")
+    pub group: String,
+    /// Only consider nodes whose name contains this keyword (case-insensitive), e.g. "香港" or "JP"
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// URL used for the latency test (default: https://www.gstatic.com/generate_204)
+    #[serde(default)]
+    pub test_url: Option<String>,
+    /// Per-node timeout in milliseconds (default: 5000)
+    #[serde(default)]
+    pub timeout_ms: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -618,6 +688,141 @@ fn err(message: impl Into<String>) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::error(vec![ContentBlock::text(message.into())]))
 }
 
+/// Map a tool to its permission groups from its annotations: "query" for
+/// read-only tools, "destructive" for destructive ones, "network" for tools
+/// that make the core reach out, and "write" for everything else that
+/// changes state. Returns the first group that is disabled, if any.
+fn first_disabled_group<'a>(disabled: &'a [String], tool: &rmcp::model::Tool) -> Option<&'a str> {
+    let annotations = tool.annotations.as_ref();
+    let read_only = annotations.and_then(|a| a.read_only_hint).unwrap_or(false);
+    let destructive = annotations.and_then(|a| a.destructive_hint).unwrap_or(false);
+    let open_world = annotations.and_then(|a| a.open_world_hint).unwrap_or(false);
+    let mut groups: Vec<&str> = Vec::new();
+    if read_only {
+        groups.push("query");
+    }
+    if destructive {
+        groups.push("destructive");
+    }
+    if !read_only && !destructive {
+        groups.push("write");
+    }
+    if open_world {
+        groups.push("network");
+    }
+    groups
+        .into_iter()
+        .find(|group| disabled.iter().any(|d| d.eq_ignore_ascii_case(group)))
+}
+
+/// Set a boolean Verge flag (system proxy / TUN), registering the inverse
+/// for undo_last_change when the value actually changed.
+async fn execute_set_verge_flag(state: &SharedState, key: &str, enabled: bool) -> Result<serde_json::Value> {
+    let verge = verge_api(state)?;
+    let previous = verge.verge_config().await.ok().and_then(|c| c.get(key)?.as_bool());
+    let outcome = match key {
+        "enable_system_proxy" => verge.set_system_proxy(enabled).await?,
+        "enable_tun_mode" => verge.set_tun_mode(enabled).await?,
+        other => anyhow::bail!("unsupported flag {other}"),
+    };
+    if let Some(prev) = previous.filter(|prev| *prev != enabled) {
+        let action = match key {
+            "enable_system_proxy" => UndoAction::SystemProxy(prev),
+            _ => UndoAction::TunMode(prev),
+        };
+        state.register_undo(action);
+    }
+    Ok(outcome)
+}
+
+/// Change the mixed port, registering the inverse for undo_last_change.
+async fn execute_set_mixed_port(state: &SharedState, port: u16) -> Result<serde_json::Value> {
+    let verge = verge_api(state)?;
+    let previous = verge
+        .verge_config()
+        .await
+        .ok()
+        .and_then(|c| c.get("verge_mixed_port")?.as_u64())
+        .and_then(|p| u16::try_from(p).ok());
+    let outcome = verge.set_mixed_port(port).await?;
+    if let Some(prev) = previous.filter(|prev| *prev != port) {
+        state.register_undo(UndoAction::MixedPort(prev));
+    }
+    Ok(outcome)
+}
+
+/// Replay the inverse of the last reversible change (undo_last_change).
+async fn execute_undo(state: &SharedState, action: &UndoAction) -> Result<serde_json::Value> {
+    match action {
+        UndoAction::Mode(mode) => guarded_mode_change(state, mode).await,
+        UndoAction::LogLevel(level) => match &state.verge {
+            Some(verge) => {
+                verge.set_log_level(level).await?;
+                Ok(json!({ "ok": true, "log_level": level, "persisted": true }))
+            }
+            None => guarded_patch(&state.core, json!({ "log-level": level })).await,
+        },
+        UndoAction::SelectNode { group, node } => {
+            state.core.select_node(group, node).await?;
+            Ok(json!({ "ok": true, "group": group, "node": node }))
+        }
+        UndoAction::SwitchProfile(uid) => {
+            let outcome = verge_api(state)?.switch_profile(uid).await?;
+            Ok(json!({ "ok": true, "outcome": outcome }))
+        }
+        UndoAction::SystemProxy(enabled) => {
+            let outcome = verge_api(state)?.set_system_proxy(*enabled).await?;
+            Ok(json!({ "ok": true, "outcome": outcome }))
+        }
+        UndoAction::TunMode(enabled) => {
+            let outcome = verge_api(state)?.set_tun_mode(*enabled).await?;
+            Ok(json!({ "ok": true, "outcome": outcome }))
+        }
+        UndoAction::MixedPort(port) => {
+            let outcome = verge_api(state)?.set_mixed_port(*port).await?;
+            Ok(json!({ "ok": true, "outcome": outcome }))
+        }
+    }
+}
+
+/// The rule types diagnose_domain can evaluate against a bare domain.
+/// Everything else (GEOIP, IP-CIDR, GEOSITE, AND/OR/NOT, ...) needs data the
+/// domain alone does not provide; those rules are counted and skipped.
+fn rule_matches_domain(rule_type: &str, payload: &str, domain: &str) -> Option<bool> {
+    match rule_type.to_ascii_uppercase().replace(['-', '_'], "").as_str() {
+        "DOMAIN" => Some(domain == payload),
+        "DOMAINSUFFIX" => Some(domain == payload || domain.ends_with(&format!(".{payload}"))),
+        "DOMAINKEYWORD" => Some(domain.contains(payload)),
+        "MATCH" => Some(true),
+        _ => None,
+    }
+}
+
+/// Follow a policy through proxy groups to the node that would actually
+/// carry the traffic: PROXY -> currently selected node -> ... (max 5 hops).
+async fn resolve_policy_chain(core: &Arc<dyn CoreApi>, policy: &str) -> (Vec<String>, String) {
+    let mut chain = vec![policy.to_string()];
+    let mut current = policy.to_string();
+    for _ in 0..5 {
+        let Ok(proxies) = core.proxies().await else { break };
+        let next = proxies
+            .get("proxies")
+            .and_then(|p| p.get(&current))
+            .and_then(|g| g.get("now"))
+            .and_then(|n| n.as_str())
+            .map(str::to_string);
+        match next {
+            Some(node) if node != current => {
+                chain.push(node.clone());
+                current = node;
+            }
+            _ => break,
+        }
+    }
+    let endpoint = current;
+    (chain, endpoint)
+}
+
 /// Execute a pending destructive action against the core (or the app).
 /// Apply a named scene: set its mode and re-select its stored nodes, rolling
 /// back on any mid-failure.
@@ -706,7 +911,15 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
                 .verge
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("app-level tools are not available in this build"))?;
+            let previous = verge
+                .profiles()
+                .await
+                .ok()
+                .and_then(|p| p.get("current")?.as_str().map(str::to_string));
             let outcome = verge.switch_profile(uid).await?;
+            if let Some(prev) = previous.filter(|prev| prev != uid) {
+                state.register_undo(UndoAction::SwitchProfile(prev));
+            }
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
         PendingAction::ApplyScene(name) => execute_apply_scene(state, name).await,
@@ -719,18 +932,15 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
         PendingAction::SetSystemProxy(enabled) => {
-            let verge = verge_api(state)?;
-            let outcome = verge.set_system_proxy(*enabled).await?;
+            let outcome = execute_set_verge_flag(state, "enable_system_proxy", *enabled).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
         PendingAction::SetTunMode(enabled) => {
-            let verge = verge_api(state)?;
-            let outcome = verge.set_tun_mode(*enabled).await?;
+            let outcome = execute_set_verge_flag(state, "enable_tun_mode", *enabled).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
         PendingAction::SetMixedPort(port) => {
-            let verge = verge_api(state)?;
-            let outcome = verge.set_mixed_port(*port).await?;
+            let outcome = execute_set_mixed_port(state, *port).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
         }
         PendingAction::ImportProfile { url, name } => {
@@ -781,9 +991,6 @@ async fn guarded_mode_change(state: &SharedState, mode: &str) -> Result<serde_js
     // Serialize mode switches: concurrent clients must not interleave
     // patch + verify sequences.
     let _serialize = state.mode_lock.lock().await;
-    let Some(verge) = &state.verge else {
-        return guarded_patch(&state.core, json!({ "mode": mode })).await;
-    };
     let old_mode = state
         .core
         .base_config()
@@ -791,6 +998,13 @@ async fn guarded_mode_change(state: &SharedState, mode: &str) -> Result<serde_js
         .ok()
         .and_then(|c| c.get("mode").and_then(|m| m.as_str()).map(str::to_string))
         .filter(|m| !m.is_empty());
+    let Some(verge) = &state.verge else {
+        let outcome = guarded_patch(&state.core, json!({ "mode": mode })).await?;
+        if let Some(old) = old_mode.filter(|old| old != mode) {
+            state.register_undo(UndoAction::Mode(old));
+        }
+        return Ok(outcome);
+    };
     // change_mode persists via the app and rolls the core back itself when the
     // persist fails, so reaching this line means disk and core agree.
     verge.change_mode(mode).await?;
@@ -815,6 +1029,9 @@ async fn guarded_mode_change(state: &SharedState, mode: &str) -> Result<serde_js
                     "mode read-back shows {:?}, expected {mode:?}; rollback: {rollback}",
                     live
                 );
+            }
+            if let Some(old) = old_mode.filter(|old| old != mode) {
+                state.register_undo(UndoAction::Mode(old));
             }
             Ok(json!({ "ok": true, "mode": mode, "persisted": true, "rolled_back": false }))
         }
@@ -1212,8 +1429,21 @@ impl ClashVergeMcp {
                 .audit("select_node", &args, "rejected", Some("empty group or node"));
             return err("group and node must not be empty");
         }
+        let previous = self
+            .state
+            .core
+            .proxies()
+            .await
+            .ok()
+            .and_then(|p| p.get("proxies")?.get(group)?.get("now")?.as_str().map(str::to_string));
         match self.state.core.select_node(group, node).await {
             Ok(()) => {
+                if let Some(prev) = previous.filter(|prev| prev != node) {
+                    self.state.register_undo(UndoAction::SelectNode {
+                        group: group.to_string(),
+                        node: prev,
+                    });
+                }
                 self.state.audit("select_node", &args, "ok", None);
                 ok(json!({ "ok": true, "group": group, "node": node }))
             }
@@ -1852,8 +2082,18 @@ impl ClashVergeMcp {
         let Some(verge) = self.state.verge.clone() else {
             return err("app-level tools are not available in this build");
         };
+        let previous = self
+            .state
+            .core
+            .base_config()
+            .await
+            .ok()
+            .and_then(|c| c.get("log-level")?.as_str().map(str::to_string));
         match verge.set_log_level(&level).await {
             Ok(()) => {
+                if let Some(prev) = previous.filter(|prev| prev != &level) {
+                    self.state.register_undo(UndoAction::LogLevel(prev));
+                }
                 self.state.audit("set_log_level", &args, "ok", None);
                 ok(json!({ "ok": true, "log_level": level, "persisted": true }))
             }
@@ -2117,6 +2357,240 @@ impl ClashVergeMcp {
     }
 
     #[tool(
+        description = "Diagnose how a domain is handled: which rule matches it, which policy and node the traffic lands on, and whether live connections to it exist. Answers 'why does this site (not) go through the proxy?'",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn diagnose_domain(
+        &self,
+        Parameters(req): Parameters<DiagnoseDomainRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        // Trim a pasted URL to its host; lowercase for matching.
+        let raw = req
+            .domain
+            .trim()
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        let host = raw
+            .split(['/', ':', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let args = json!({ "domain": host }).to_string();
+        if host.is_empty() {
+            self.state
+                .audit("diagnose_domain", &args, "rejected", Some("empty domain"));
+            return err("domain must not be empty");
+        }
+        let core = Arc::clone(&self.state.core);
+        let domain = host;
+        self.read("diagnose_domain", &args, async move {
+            let mode = core
+                .base_config()
+                .await
+                .ok()
+                .and_then(|c| c.get("mode").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "unknown".to_string());
+
+            // Walk the ruleset in order; first match wins, like the core.
+            let rules = core.rules().await.unwrap_or_else(|_| json!({ "rules": [] }));
+            let mut matched: Option<(String, String, String)> = None;
+            let mut skipped = 0u32;
+            if let Some(list) = rules.get("rules").and_then(|r| r.as_array()) {
+                for rule in list {
+                    let rule_type = rule.get("type").and_then(Value::as_str).unwrap_or("");
+                    let payload = rule.get("payload").and_then(Value::as_str).unwrap_or("");
+                    let policy = rule.get("proxy").and_then(Value::as_str).unwrap_or("");
+                    match rule_matches_domain(rule_type, payload, &domain) {
+                        Some(true) => {
+                            matched = Some((rule_type.to_string(), payload.to_string(), policy.to_string()));
+                            break;
+                        }
+                        Some(false) => {}
+                        None => skipped += 1,
+                    }
+                }
+            }
+
+            let (chain, endpoint, policy) = match &matched {
+                Some((_, _, policy)) => {
+                    let (chain, endpoint) = resolve_policy_chain(&core, policy).await;
+                    (chain, endpoint, policy.clone())
+                }
+                None => (Vec::new(), String::new(), String::new()),
+            };
+
+            // Live connections to this domain (by sniffed or requested host).
+            let connections = core.connections().await.unwrap_or_else(|_| json!({ "connections": [] }));
+            let live: Vec<serde_json::Value> = connections
+                .get("connections")
+                .and_then(|c| c.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter(|c| {
+                            let meta = c.get("metadata");
+                            let host = meta.and_then(|m| m.get("host")).and_then(Value::as_str).unwrap_or("");
+                            let sniffed = meta.and_then(|m| m.get("sniffHost")).and_then(Value::as_str).unwrap_or("");
+                            [host, sniffed].iter().any(|h| {
+                                let h = h.to_ascii_lowercase();
+                                h == domain || h.ends_with(&format!(".{domain}"))
+                            })
+                        })
+                        .take(5)
+                        .map(|c| {
+                            json!({
+                                "id": c.get("id"),
+                                "chains": c.get("chains"),
+                                "rule": c.get("rule"),
+                                "rule_chain": c.get("ruleChain"),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            Ok(json!({
+                "domain": domain,
+                "mode": mode,
+                "matched_rule": matched.map(|(t, p, _)| json!({ "type": t, "payload": p, "policy": policy })),
+                "policy_chain": chain,
+                "endpoint": endpoint,
+                "live_connections": live.len(),
+                "live_sample": live,
+                "unevaluated_rule_types": skipped,
+                "note": "Rule match is evaluated against the domain string only; GEOIP/IP-CIDR/GEOSITE/logical rules need data a bare domain does not provide and were skipped.",
+            }))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Latency-test every node in a proxy group and switch the group to the fastest working node (optionally only nodes whose name contains a keyword, e.g. a region)",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn smart_select(&self, Parameters(req): Parameters<SmartSelectRequest>) -> Result<CallToolResult, McpError> {
+        let args = json!({ "group": req.group, "filter": req.filter }).to_string();
+        if let Some(rejection) = self.read_only_rejection("smart_select", &args) {
+            return rejection;
+        }
+        let group = req.group.trim();
+        if group.is_empty() {
+            self.state.audit("smart_select", &args, "rejected", Some("empty group"));
+            return err("group name must not be empty");
+        }
+        let test_url = req
+            .test_url
+            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
+        let timeout_ms = req.timeout_ms.unwrap_or(5000);
+        let filter = req.filter.map(|f| f.to_ascii_lowercase());
+
+        let delays = match self.state.core.delay_group(group, &test_url, timeout_ms).await {
+            Ok(value) => value,
+            Err(e) => {
+                self.state.audit("smart_select", &args, "error", Some(&e.to_string()));
+                return Err(internal("latency-test group", e));
+            }
+        };
+        // Accept both the flat node->ms map the core returns and a
+        // single-key {group: {...}} wrap.
+        let map = delays
+            .as_object()
+            .and_then(|o| o.get(group).and_then(Value::as_object).or(Some(o)))
+            .cloned()
+            .unwrap_or_default();
+        let mut candidates: Vec<(String, u64)> = map
+            .iter()
+            .filter_map(|(node, ms)| ms.as_u64().map(|ms| (node.clone(), ms)))
+            .filter(|(_, ms)| *ms > 0 && *ms <= u64::from(timeout_ms))
+            .collect();
+        let tested = candidates.len();
+        if let Some(keyword) = &filter {
+            candidates.retain(|(node, _)| node.to_ascii_lowercase().contains(keyword));
+        }
+        candidates.sort_by_key(|(_, ms)| *ms);
+        let Some((node, delay_ms)) = candidates.into_iter().next() else {
+            self.state
+                .audit("smart_select", &args, "error", Some("no working node"));
+            return err(format!(
+                "no working node in group {group:?} (tested {tested}, after filter {filter:?}: none left)"
+            ));
+        };
+
+        let previous = self
+            .state
+            .core
+            .proxies()
+            .await
+            .ok()
+            .and_then(|p| p.get("proxies")?.get(group)?.get("now")?.as_str().map(str::to_string));
+        match self.state.core.select_node(group, &node).await {
+            Ok(()) => {
+                if let Some(prev) = previous.filter(|prev| prev != &node) {
+                    self.state.register_undo(UndoAction::SelectNode {
+                        group: group.to_string(),
+                        node: prev,
+                    });
+                }
+                self.state.audit("smart_select", &args, "ok", None);
+                ok(json!({
+                    "ok": true,
+                    "group": group,
+                    "node": node,
+                    "delay_ms": delay_ms,
+                    "tested": tested,
+                    "filter": filter,
+                }))
+            }
+            Err(e) => {
+                self.state.audit("smart_select", &args, "error", Some(&e.to_string()));
+                Err(internal("select node", e))
+            }
+        }
+    }
+
+    #[tool(
+        description = "Undo the most recent reversible change (mode switch, node selection, profile switch, log level, system proxy, TUN, mixed port). Single-level: only the latest change can be undone; destructive confirm-gated actions never enter the undo slot.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn undo_last_change(&self) -> Result<CallToolResult, McpError> {
+        if let Some(rejection) = self.read_only_rejection("undo_last_change", "{}") {
+            return rejection;
+        }
+        let entry = self.state.undo.lock().ok().and_then(|mut slot| slot.take());
+        let Some(entry) = entry else {
+            self.state
+                .audit("undo_last_change", "{}", "rejected", Some("nothing to undo"));
+            return err("nothing to undo: no reversible change has been made yet");
+        };
+        match execute_undo(&self.state, &entry.action).await {
+            Ok(value) => {
+                self.state.audit("undo_last_change", &entry.description, "ok", None);
+                ok(json!({ "ok": true, "undone": entry.description, "result": value }))
+            }
+            Err(e) => {
+                self.state
+                    .audit("undo_last_change", &entry.description, "error", Some(&e.to_string()));
+                Err(internal("undo last change", e))
+            }
+        }
+    }
+
+    #[tool(
         description = "Execute a destructive action previously registered by a destructive tool, using its single-use confirmation token.",
         annotations(
             read_only_hint = false,
@@ -2265,6 +2739,23 @@ impl ServerHandler for ClashVergeMcp {
                 RequestContextInfo { caller, session_id }
             })
             .unwrap_or_default();
+        // Per-tool-group permissions from mcp.json: reject the call (with an
+        // audited trail) when any group the tool belongs to is disabled.
+        if !self.state.disabled_tool_groups.is_empty() {
+            let blocked = self
+                .tool_router
+                .get(request.name.as_ref())
+                .and_then(|tool| first_disabled_group(&self.state.disabled_tool_groups, tool));
+            if let Some(group) = blocked {
+                let detail = format!("tool group \"{group}\" is disabled in mcp.json");
+                self.state.audit(&request.name, "{}", "rejected", Some(&detail));
+                return err(format!(
+                    "tool \"{}\" is unavailable: group \"{group}\" is disabled in mcp.json (disabled_tool_groups)",
+                    request.name
+                ))
+                .map(Into::into);
+            }
+        }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         REQUEST_CONTEXT.scope(info, self.tool_router.call(tcc)).await
     }
@@ -2371,6 +2862,18 @@ impl ServerHandler for ClashVergeMcp {
                         .with_description("Proxy group to test (required)")
                         .with_required(true)]),
                 ),
+                Prompt::new(
+                    "subscription-health-check",
+                    Some("订阅体检：检查订阅状态、流量与节点可用性，并给出处理建议"),
+                    None,
+                ),
+                Prompt::new(
+                    "custom-rule-writer",
+                    Some("规则编写助手：把一个域名/需求写成一条自定义规则并安全地加入全局 Merge 配置"),
+                    Some(vec![PromptArgument::new("target")
+                        .with_description("要写规则的域名或需求描述（必填）")
+                        .with_required(true)]),
+                ),
             ],
             ..Default::default()
         })
@@ -2419,6 +2922,28 @@ impl ServerHandler for ClashVergeMcp {
                      2. Ignore timeout entries (delay 0 or errors) and rank the rest by latency.\n\
                      3. Report the top 3 candidates with their delays.\n\
                      4. Ask the user which one to use, then call select_node to apply it."
+                )
+            }
+            "subscription-health-check" => "帮我做一次订阅和节点体检，全程用中文回答：\n\
+                 1. 调用 list_profiles，列出所有订阅的名称、更新时间和当前在用的那个。\n\
+                 2. 调用 get_proxy_providers，看各 provider 的节点数和最近健康检查结果。\n\
+                 3. 读取 clash-verge://state 资源，确认内核运行状态、当前模式和活动连接数。\n\
+                 4. 对主要策略组各挑一个代表，必要时建议我用 test_group_delay 或 smart_select 实测。\n\
+                 5. 用中文汇总：哪些订阅该更新、哪些节点可能失效、下一步建议。未经我同意不要改动任何配置。"
+                .to_string(),
+            "custom-rule-writer" => {
+                let Some(target) = arg("target") else {
+                    return Err(McpError::invalid_params(
+                        "missing required argument",
+                        Some(json!({ "argument": "target" })),
+                    ));
+                };
+                format!(
+                    "帮我为「{target}」写一条 Clash 自定义规则，全程用中文回答：\n\
+                     1. 先用 diagnose_domain 查这个目标现在命中哪条规则、落到哪个策略。\n\
+                     2. 调用 get_proxies 列出可用的策略组名称，和我确认它应该走哪个策略（代理/直连/拒绝，或某个具体组）。\n\
+                     3. 草拟一条规则（类型、payload、策略），说明作用和优先级位置（first 或 last）。\n\
+                     4. 经我确认后，调用 add_custom_rule 加入并说明它已生效；加完可用 diagnose_domain 复测验证。"
                 )
             }
             _ => {
