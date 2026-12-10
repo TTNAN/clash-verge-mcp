@@ -1283,6 +1283,42 @@ impl ClashVergeMcp {
         })
     }
 
+    /// Attempt in-band confirmation via MCP elicitation. Returns None when
+    /// the client cannot serve elicitation (the caller then falls back to
+    /// the confirmation-token flow).
+    async fn try_elicit_confirmation(
+        &self,
+        tool: &str,
+        args: &str,
+        action: &PendingAction,
+    ) -> Option<Result<CallToolResult, McpError>> {
+        let peer = current_request_context().peer?;
+        let supports = peer
+            .peer_info()
+            .is_some_and(|info| info.capabilities.elicitation.is_some());
+        if !supports {
+            return None;
+        }
+        match elicit_confirmation(&peer, action).await {
+            ElicitOutcome::Approved => Some(match execute_action(&self.state, action).await {
+                Ok(value) => {
+                    self.state.audit(tool, args, "ok", Some("confirmed via elicitation"));
+                    ok(json!({ "ok": true, "result": value, "confirmed": "elicitation" }))
+                }
+                Err(e) => {
+                    self.state.audit(tool, args, "error", Some(&e.to_string()));
+                    Err(internal(tool, e))
+                }
+            }),
+            ElicitOutcome::Rejected => {
+                self.state
+                    .audit(tool, args, "rejected", Some("declined via elicitation"));
+                Some(err(format!("action declined by the user: {}", action.describe())))
+            }
+            ElicitOutcome::Unsupported => None,
+        }
+    }
+
     async fn gated(&self, tool: &str, args: &str, action: PendingAction) -> Result<CallToolResult, McpError> {
         self.state.audit(tool, args, "requested", None);
         if let Err(reason) = self.state.ensure_writable() {
@@ -1306,32 +1342,8 @@ impl ClashVergeMcp {
         // ask it directly and execute on accept, instead of the token round-trip.
         // Any failure (older client, unsupported protocol, transport error)
         // falls back to the token flow below.
-        if let Some(peer) = current_request_context().peer {
-            let supports = peer
-                .peer_info()
-                .is_some_and(|info| info.capabilities.elicitation.is_some());
-            if supports {
-                match elicit_confirmation(&peer, &action).await {
-                    ElicitOutcome::Approved => {
-                        return match execute_action(&self.state, &action).await {
-                            Ok(value) => {
-                                self.state.audit(tool, args, "ok", Some("confirmed via elicitation"));
-                                ok(json!({ "ok": true, "result": value, "confirmed": "elicitation" }))
-                            }
-                            Err(e) => {
-                                self.state.audit(tool, args, "error", Some(&e.to_string()));
-                                Err(internal(tool, e))
-                            }
-                        };
-                    }
-                    ElicitOutcome::Rejected => {
-                        self.state
-                            .audit(tool, args, "rejected", Some("declined via elicitation"));
-                        return err(format!("action declined by the user: {}", action.describe()));
-                    }
-                    ElicitOutcome::Unsupported => {}
-                }
-            }
+        if let Some(outcome) = self.try_elicit_confirmation(tool, args, &action).await {
+            return outcome;
         }
         let token = self.state.confirmations.register(
             action.clone(),
