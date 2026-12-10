@@ -369,7 +369,7 @@ const SettingMcp = ({ onError }: Props) => {
           columnGap: 2,
         }}
       >
-        <Box sx={{ flex: '1 1 240px', minWidth: 220 }}>
+        <Box sx={{ width: { xs: '100%', md: 'calc(50% - 8px)' } }}>
           <List
             subheader={
               <GroupHeader
@@ -519,7 +519,7 @@ const SettingMcp = ({ onError }: Props) => {
           </List>
         </Box>
 
-        <Box sx={{ flex: '1 1 240px', minWidth: 220 }}>
+        <Box sx={{ width: { xs: '100%', md: 'calc(50% - 8px)' } }}>
           <List
             subheader={
               <GroupHeader
@@ -688,7 +688,7 @@ const SettingMcp = ({ onError }: Props) => {
           </List>
         </Box>
 
-        <Box sx={{ flex: '1 1 240px', minWidth: 220 }}>
+        <Box sx={{ width: { xs: '100%', md: 'calc(50% - 8px)' } }}>
           <List
             subheader={
               <GroupHeader
