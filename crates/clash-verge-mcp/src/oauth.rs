@@ -521,7 +521,7 @@ fn oauth_error(err: &str, desc: &str) -> Response {
 }
 
 /// GET /.well-known/oauth-authorization-server
-pub async fn authorization_server_metadata(req: Request<Body>) -> Response {
+pub(crate) async fn authorization_server_metadata(req: Request<Body>) -> Response {
     let issuer = issuer_from(&req);
     axum::Json(serde_json::json!({
         "issuer": issuer,
@@ -538,7 +538,7 @@ pub async fn authorization_server_metadata(req: Request<Body>) -> Response {
 }
 
 /// GET /.well-known/oauth-protected-resource
-pub async fn protected_resource_metadata(req: Request<Body>) -> Response {
+pub(crate) async fn protected_resource_metadata(req: Request<Body>) -> Response {
     let issuer = issuer_from(&req);
     axum::Json(serde_json::json!({
         "resource": format!("{issuer}/mcp"),
@@ -549,7 +549,7 @@ pub async fn protected_resource_metadata(req: Request<Body>) -> Response {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct RegisterRequest {
+pub(crate) struct RegisterRequest {
     client_name: Option<String>,
     redirect_uris: Option<Vec<String>>,
     #[serde(flatten)]
@@ -557,7 +557,7 @@ pub struct RegisterRequest {
 }
 
 /// POST /oauth/register — RFC 7591 dynamic client registration (public clients).
-pub async fn register(State(oauth): State<std::sync::Arc<OAuthServer>>, body: String) -> Response {
+pub(crate) async fn register(State(oauth): State<std::sync::Arc<OAuthServer>>, body: String) -> Response {
     let parsed: Result<RegisterRequest, _> = serde_json::from_str(&body);
     let Ok(req) = parsed else {
         return oauth_error("invalid_client_metadata", "request body must be JSON");
@@ -591,7 +591,7 @@ pub async fn register(State(oauth): State<std::sync::Arc<OAuthServer>>, body: St
 }
 
 #[derive(Debug, Deserialize)]
-pub struct AuthorizeQuery {
+pub(crate) struct AuthorizeQuery {
     response_type: Option<String>,
     client_id: Option<String>,
     redirect_uri: Option<String>,
@@ -644,7 +644,7 @@ button{{font-size:1rem;padding:.6rem 1.4rem;margin-right:.8rem;border-radius:6px
 }
 
 /// GET /oauth/authorize — show the consent page.
-pub async fn authorize_get(
+pub(crate) async fn authorize_get(
     State(oauth): State<std::sync::Arc<OAuthServer>>,
     axum::extract::Query(q): axum::extract::Query<AuthorizeQuery>,
 ) -> Response {
@@ -688,7 +688,7 @@ pub async fn authorize_get(
 }
 
 #[derive(Debug, Deserialize)]
-pub struct AuthorizeForm {
+pub(crate) struct AuthorizeForm {
     decision: Option<String>,
     client_id: Option<String>,
     redirect_uri: Option<String>,
@@ -711,7 +711,7 @@ pub struct AuthorizeForm {
 ///   consent page is reached through a reverse tunnel;
 /// - the consent form carries a single-use CSRF token;
 /// - approval requires re-entering the local static bearer token.
-pub async fn authorize_post(
+pub(crate) async fn authorize_post(
     State(oauth): State<std::sync::Arc<OAuthServer>>,
     headers: axum::http::HeaderMap,
     body: String,
@@ -802,7 +802,7 @@ fn redirect_with(uri: &str, params: &[(&str, &str)], state: Option<&str>) -> Res
 }
 
 #[derive(Debug, Deserialize)]
-pub struct TokenForm {
+pub(crate) struct TokenForm {
     grant_type: Option<String>,
     code: Option<String>,
     redirect_uri: Option<String>,
@@ -811,7 +811,7 @@ pub struct TokenForm {
 }
 
 /// POST /oauth/token — authorization_code and refresh_token grants.
-pub async fn token(State(oauth): State<std::sync::Arc<OAuthServer>>, body: String) -> Response {
+pub(crate) async fn token(State(oauth): State<std::sync::Arc<OAuthServer>>, body: String) -> Response {
     let form: TokenForm = match serde_urlencoded::from_bytes(body.as_bytes()) {
         Ok(f) => f,
         Err(_) => return oauth_error("invalid_request", "invalid form body"),

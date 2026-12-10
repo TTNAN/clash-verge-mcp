@@ -324,13 +324,13 @@ impl SharedState {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct SwitchModeRequest {
+pub(crate) struct SwitchModeRequest {
     /// Outbound mode: "rule" (follow rules), "global" (use GLOBAL group), "direct" (no proxy)
     pub mode: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct DelayGroupRequest {
+pub(crate) struct DelayGroupRequest {
     /// Name of the proxy group to latency-test
     pub group: String,
     /// URL used for the latency test (default: https://www.gstatic.com/generate_204)
@@ -340,7 +340,7 @@ pub struct DelayGroupRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct SelectNodeRequest {
+pub(crate) struct SelectNodeRequest {
     /// Name of the proxy group (e.g. "PROXY")
     pub group: String,
     /// Name of the node to select inside that group
@@ -348,25 +348,25 @@ pub struct SelectNodeRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct CloseConnectionRequest {
+pub(crate) struct CloseConnectionRequest {
     /// Connection id from get_connections
     pub id: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct ProviderRequest {
+pub(crate) struct ProviderRequest {
     /// Provider name (from get_proxy_providers / get_rule_providers)
     pub name: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct SwitchProfileRequest {
+pub(crate) struct SwitchProfileRequest {
     /// Profile uid from list_profiles
     pub uid: String,
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
-pub struct ReadContentRequest {
+pub(crate) struct ReadContentRequest {
     /// Return secrets in clear text (debugging only). Default false: passwords,
     /// UUIDs and subscription tokens are masked before the content is returned.
     #[serde(default)]
@@ -374,7 +374,7 @@ pub struct ReadContentRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct ProfileContentRequest {
+pub(crate) struct ProfileContentRequest {
     /// Profile uid from list_profiles
     pub uid: String,
     /// Return secrets in clear text (debugging only). Default false: passwords,
@@ -384,7 +384,7 @@ pub struct ProfileContentRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct SaveSceneRequest {
+pub(crate) struct SaveSceneRequest {
     /// Scene name (overwrites an existing scene with the same name)
     pub name: String,
     /// Optional human-readable note
@@ -393,44 +393,44 @@ pub struct SaveSceneRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct SampleTrafficRequest {
+pub(crate) struct SampleTrafficRequest {
     /// Seconds to sample (1-30, default 3)
     #[serde(default)]
     pub seconds: Option<u32>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct SceneNameRequest {
+pub(crate) struct SceneNameRequest {
     /// Scene name from list_scenes
     pub name: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct ConfirmRequest {
+pub(crate) struct ConfirmRequest {
     /// Single-use confirmation token returned by a destructive tool call
     pub token: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct SetLogLevelRequest {
+pub(crate) struct SetLogLevelRequest {
     /// Core log level: silent | error | warning | info | debug
     pub level: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct ToggleRequest {
+pub(crate) struct ToggleRequest {
     /// true to enable, false to disable
     pub enabled: bool,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct SetMixedPortRequest {
+pub(crate) struct SetMixedPortRequest {
     /// Mixed (HTTP+SOCKS) proxy port
     pub port: u16,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct ImportProfileRequest {
+pub(crate) struct ImportProfileRequest {
     /// Subscription URL to import (http/https)
     pub url: String,
     /// Optional display name; falls back to the subscription's own name
@@ -439,7 +439,7 @@ pub struct ImportProfileRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct CreateProfileRequest {
+pub(crate) struct CreateProfileRequest {
     /// Display name of the new local profile
     pub name: String,
     /// Optional initial YAML content; a minimal template is used when omitted
@@ -448,7 +448,7 @@ pub struct CreateProfileRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct CustomRuleRequest {
+pub(crate) struct CustomRuleRequest {
     /// One clash rule line, e.g. "DOMAIN-SUFFIX,example.com,DIRECT"
     pub rule: String,
     /// Where to add it: "first" (highest priority) or "last" (just before MATCH). Default: "first"
@@ -457,7 +457,7 @@ pub struct CustomRuleRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-pub struct DeleteCustomRuleRequest {
+pub(crate) struct DeleteCustomRuleRequest {
     /// Exact rule line to remove, e.g. "DOMAIN-SUFFIX,example.com,DIRECT"
     pub rule: String,
 }

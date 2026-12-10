@@ -19,7 +19,7 @@ use crate::oauth::{is_loopback_authority, issuer_from, OAuthServer};
 
 /// Auth inputs shared by the middleware.
 #[derive(Clone)]
-pub struct AuthState {
+pub(crate) struct AuthState {
     /// Static bearer token from `mcp.json`.
     pub token: Arc<str>,
     /// OAuth-issued access tokens.
@@ -29,7 +29,7 @@ pub struct AuthState {
 /// Authenticated caller identity, inserted into request extensions by the
 /// bearer middleware and read by the MCP layer for audit attribution.
 #[derive(Debug, Clone)]
-pub struct CallerIdentity(pub String);
+pub(crate) struct CallerIdentity(pub(crate) String);
 
 /// MCP spec hardening against DNS rebinding: when a browser-grade request
 /// carries an Origin header, that origin must be this server itself — a
@@ -66,7 +66,7 @@ fn rebinding_rejection(req: &Request<Body>) -> Option<Response> {
 /// static token nor a live OAuth access token. On success, tag the request
 /// with a [`CallerIdentity`] (`static-token` or `oauth:<client_id>`) so the
 /// audit log can attribute every tool call to its caller.
-pub async fn require_bearer(State(state): State<AuthState>, mut req: Request<Body>, next: Next) -> Response {
+pub(crate) async fn require_bearer(State(state): State<AuthState>, mut req: Request<Body>, next: Next) -> Response {
     if let Some(rejection) = rebinding_rejection(&req) {
         return rejection;
     }

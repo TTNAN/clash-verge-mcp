@@ -18,9 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_FIELD: usize = 200;
 
 /// Rotate the live log once it would grow past this many bytes.
-pub const DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// Rotated backups kept next to the live file (`<name>.1.jsonl` and up).
-pub const DEFAULT_KEEP: usize = 3;
+pub(crate) const DEFAULT_KEEP: usize = 3;
 
 fn truncate(s: &str) -> String {
     if s.chars().count() <= MAX_FIELD {
