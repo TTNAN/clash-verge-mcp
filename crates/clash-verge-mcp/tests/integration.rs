@@ -2694,6 +2694,87 @@ async fn native_dialog_queue_overflow_rejected() {
 }
 
 #[tokio::test]
+async fn confirm_tools_hidden_when_self_confirm_off() {
+    let mut config = mock_config("secret");
+    config.allow_self_confirm = false;
+    let server = start(Arc::new(MockCore::default()), None, config, None)
+        .await
+        .expect("start");
+    let client = mcp_client(server.addr).await;
+
+    let tools = client.list_tools(Default::default()).await.expect("list_tools");
+    assert_eq!(tools.tools.len(), 48, "confirm/cancel hidden: {}", tools.tools.len());
+    assert!(
+        tools
+            .tools
+            .iter()
+            .all(|t| t.name.as_ref() != "confirm_action" && t.name.as_ref() != "cancel_action"),
+        "token tools must not be listed when self-confirm is off"
+    );
+
+    client.cancel().await.expect("cancel");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn queue_wait_counts_toward_confirmation_timeout() {
+    use rmcp::model::CallToolRequestParams;
+    let core = Arc::new(MockCore::default());
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let confirmer = Arc::new(MockConfirmer {
+        outcome: std::sync::Mutex::new(Some(ConfirmOutcome::Allowed)),
+        gate: gate.clone(),
+        ..Default::default()
+    });
+    let mut config = mock_config("secret");
+    config.elicitation_timeout_secs = 2;
+    let server = start_with_confirmer(core.clone(), None, config, None, Some(confirmer.clone()))
+        .await
+        .expect("start");
+    let client = Arc::new(mcp_client(server.addr).await);
+
+    // Two concurrent destructive calls: one holds the dialog slot until its
+    // 2s timeout; the other must spend its whole budget queued behind it
+    // and be rejected without ever prompting.
+    let c1 = client.clone();
+    let first = tokio::spawn(async move {
+        c1.call_tool(CallToolRequestParams::new("close_all_connections"))
+            .await
+            .expect("call")
+    });
+    // Queue the second call only once the first actually holds the dialog
+    // slot, so the two overlap regardless of machine speed.
+    while confirmer.seen.lock().expect("seen").is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let c2 = client.clone();
+    let second = tokio::spawn(async move {
+        c2.call_tool(CallToolRequestParams::new("close_all_connections"))
+            .await
+            .expect("call")
+    });
+
+    let first = first.await.expect("join");
+    let second = second.await.expect("join");
+    gate.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    assert_eq!(first.is_error, Some(true), "first times out: {:?}", first.content);
+    assert_eq!(second.is_error, Some(true), "second rejected: {:?}", second.content);
+    let second_text = format!("{:?}", second.content);
+    assert!(
+        second_text.contains("no answer in time"),
+        "second rejects as timeout: {second_text}"
+    );
+    let seen_count = confirmer.seen.lock().expect("seen").len();
+    assert_eq!(
+        seen_count, 1,
+        "only one call may prompt; the queued one never shows: {seen_count}"
+    );
+    assert!(core.closed.lock().expect("closed").is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn no_token_when_self_confirm_off_and_no_confirmer() {
     use rmcp::model::CallToolRequestParams;
     let core = Arc::new(MockCore::default());

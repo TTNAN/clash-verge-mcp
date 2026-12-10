@@ -1,8 +1,10 @@
 //! The MCP tool surface, backed by a [`CoreApi`].
 //!
 //! Guardrails, per the agreed architecture:
-//! - destructive operations do not execute on first call: they register a
-//!   single-use confirmation token that `confirm_action` must redeem;
+//! - destructive operations do not execute on first call: the user confirms
+//!   in the client (elicitation) or the app's native dialog; when AI
+//!   self-confirm is enabled, a single-use confirmation token that
+//!   `confirm_action` must redeem is returned instead;
 //! - config writes go through snapshot → apply → health-check → rollback;
 //! - every tool call is recorded in the audit log (summaries only).
 
@@ -1611,12 +1613,34 @@ impl ClashVergeMcp {
             }
         }
         let _slot = QueueSlot(&self.state.confirm_queue);
-        let _permit = self
-            .state
-            .confirm_gate
-            .acquire()
-            .await
-            .map_err(|_| McpError::internal_error("confirmation gate closed", None))?;
+        // The whole confirmation budget covers queueing too: a request that
+        // waits behind other prompts gets only what remains of the timeout.
+        let started = std::time::Instant::now();
+        let budget = self.state.elicitation_timeout;
+        let _permit = match tokio::time::timeout(budget, self.state.confirm_gate.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Err(McpError::internal_error("confirmation gate closed", None)),
+            Err(_) => {
+                self.state
+                    .audit(tool, args, "rejected", Some("native dialog timed out"));
+                return err(format!(
+                    "confirmation got no answer in time (the dialog was still queued behind another prompt), so the action was NOT executed: {}",
+                    action.describe()
+                ));
+            }
+        };
+        let remaining = budget.saturating_sub(started.elapsed());
+        // The dialog arms its Allow button after 1s, so a prompt left with
+        // under half a second of budget is unanswerable; reject it as
+        // timed out instead of popping a dialog that cannot be confirmed.
+        if remaining < std::time::Duration::from_millis(500) {
+            self.state
+                .audit(tool, args, "rejected", Some("native dialog timed out"));
+            return err(format!(
+                "confirmation got no answer in time (the dialog was still queued behind another prompt), so the action was NOT executed: {}",
+                action.describe()
+            ));
+        }
 
         let ctx = current_request_context();
         let client = ctx
@@ -1631,7 +1655,7 @@ impl ClashVergeMcp {
             client,
             caller: ctx.caller.clone().unwrap_or_else(|| "unknown".to_string()),
             remote: ctx.remote,
-            timeout_secs: self.state.elicitation_timeout.as_secs(),
+            timeout_secs: remaining.as_secs(),
         };
         // Drop guard: if this task dies mid-prompt (session disconnect,
         // server restart) or the wait times out, close the native dialog.
@@ -1652,7 +1676,7 @@ impl ClashVergeMcp {
             id: request.id.clone(),
             open: true,
         };
-        let outcome = match tokio::time::timeout(self.state.elicitation_timeout, confirmer.confirm(request)).await {
+        let outcome = match tokio::time::timeout(remaining, confirmer.confirm(request)).await {
             Ok(outcome) => {
                 // Resolved: no need to close the prompt.
                 guard.open = false;
@@ -2104,7 +2128,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "DESTRUCTIVE: close every live connection through the core. Does not execute immediately — returns a single-use confirmation token; call confirm_action with that token to execute.",
+        description = "DESTRUCTIVE: close every live connection through the core. Does not execute immediately — the user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2118,7 +2142,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "DESTRUCTIVE: close one live connection by id. Does not execute immediately — returns a single-use confirmation token; call confirm_action with that token to execute.",
+        description = "DESTRUCTIVE: close one live connection by id. Does not execute immediately — the user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2141,7 +2165,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "DISRUPTIVE: flush the fake-ip cache; active connections re-resolve DNS. Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "DISRUPTIVE: flush the fake-ip cache; active connections re-resolve DNS. The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2154,7 +2178,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "DISRUPTIVE: flush the DNS cache. Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "DISRUPTIVE: flush the DNS cache. The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2167,7 +2191,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "DESTRUCTIVE: restart the core, dropping every connection. Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "DESTRUCTIVE: restart the core, dropping every connection. The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2335,7 +2359,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Re-fetch a subscription profile from its URL by uid (updates the stored copy; re-renders if active). Network operation; returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Re-fetch a subscription profile from its URL by uid (updates the stored copy; re-renders if active). Network operation; the user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2502,7 +2526,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Apply a saved scene atomically: validates every stored group/node first, then sets its mode and re-selects its nodes; rolls back on any failure. Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Apply a saved scene atomically: validates every stored group/node first, then sets its mode and re-selects its nodes; rolls back on any failure. The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2536,7 +2560,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Switch the active Clash Verge profile by uid (re-renders config and reloads the core). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Switch the active Clash Verge profile by uid (re-renders config and reloads the core). The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2609,7 +2633,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Enable or disable the OS system proxy (same as the GUI toggle; persisted in app settings). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Enable or disable the OS system proxy (same as the GUI toggle; persisted in app settings). The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2627,7 +2651,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Enable or disable TUN mode (same as the GUI toggle; needs the background service / admin rights). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Enable or disable TUN mode (same as the GUI toggle; needs the background service / admin rights). The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2645,7 +2669,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Change the mixed (HTTP+SOCKS) proxy port; persisted in app settings and applied to the core. Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Change the mixed (HTTP+SOCKS) proxy port; persisted in app settings and applied to the core. The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2671,7 +2695,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Import a subscription profile from a URL (same as the GUI import: downloads, validates and registers it). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Import a subscription profile from a URL (same as the GUI import: downloads, validates and registers it). The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2713,7 +2737,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Create a local profile from inline YAML content (same as the GUI 'new local profile'). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Create a local profile from inline YAML content (same as the GUI 'new local profile'). The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2747,7 +2771,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Delete a profile by uid (same as the GUI delete; removes the stored file). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Delete a profile by uid (same as the GUI delete; removes the stored file). The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2798,7 +2822,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Add a custom rule via the global Merge profile (validated, applied to the running core, rolled back on failure). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Add a custom rule via the global Merge profile (validated, applied to the running core, rolled back on failure). The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2834,7 +2858,7 @@ impl ClashVergeMcp {
     }
 
     #[tool(
-        description = "Delete a custom rule from the global Merge profile by its exact rule line (applied to the running core, rolled back on failure). Returns a single-use confirmation token; call confirm_action with it to execute.",
+        description = "Delete a custom rule from the global Merge profile by its exact rule line (applied to the running core, rolled back on failure). The user confirms in the client or the app dialog; when 'AI self-confirm' is enabled, a single-use confirmation token is returned to redeem via confirm_action instead.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -3390,8 +3414,9 @@ impl ServerHandler for ClashVergeMcp {
             "Control the Clash Verge Mihomo core: inspect proxies, connections, rules and \
                  providers; read and switch the outbound mode; test delays; select nodes; update \
                  providers and geo databases. Disruptive/destructive operations (closing \
-                 connections, cache flushes, core restart) return a single-use confirmation token \
-                 and only execute via confirm_action. Config writes are snapshotted, \
+                 connections, cache flushes, core restart) ask the user to confirm (client prompt \
+                 or app dialog); when 'AI self-confirm' is enabled they return a single-use \
+                 confirmation token and only execute via confirm_action. Config writes are snapshotted, \
                  health-checked and rolled back on failure. Every call is recorded in the audit log."
                 .to_string(),
         )
@@ -3487,6 +3512,12 @@ impl ServerHandler for ClashVergeMcp {
                     .and_then(|a| a.read_only_hint)
                     .unwrap_or(false)
             });
+        }
+        if !self.state.allow_self_confirm {
+            // Token redemption is unreachable: tokens are only minted when
+            // AI self-confirm is on, so listing these makes models call
+            // them in vain.
+            tools.retain(|tool| tool.name.as_ref() != "confirm_action" && tool.name.as_ref() != "cancel_action");
         }
         Ok(rmcp::model::ListToolsResult {
             tools,
