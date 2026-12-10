@@ -29,7 +29,7 @@
 - **域名诊断与智能选点**：`diagnose_domain` 回答"某个网站为什么走/不走代理"——命中哪条规则、落到哪个策略和节点、是否有活跃连接；`smart_select` 实测策略组全节点延迟并自动切到最快可用节点（可按名称关键词先过滤）；`undo_last_change` 一键撤销最近一次可逆改动（切模式/选点/换订阅/日志级别/系统代理/TUN/混合端口）。
 - **中文提示词模板**：内置"订阅体检"（subscription-health-check）与"规则编写助手"（custom-rule-writer）两个中文 prompts，客户端一键发起完整的订阅检查或自定义规则编写流程。
 - **订阅用量一目了然**：`list_profiles` 自动为每个订阅换算已用/剩余流量、用量百分比、到期日与"流量不足/已过期"告警，AI 客户端无需自己算。
-- **客户端内直接确认破坏性操作**：客户端支持 MCP elicitation 时（如新版 ChatGPT），删除订阅、重启内核等破坏性操作会在客户端里直接弹确认框，同意即执行、拒绝即终止；客户端声明支持但未实现（或协议版本禁止服务端发请求）时自动回退到一次性确认令牌流程，弹窗超时无人应答则直接拒绝（不再发放令牌，防止 AI 自行确认）；`mcp.json` 设 `"require_human_confirmation": true` 可强制只接受客户端内人工确认。两条路径都写审计。
+- **客户端内直接确认破坏性操作**：客户端支持 MCP elicitation 时（如新版 ChatGPT），删除订阅、重启内核等破坏性操作会在客户端里直接弹确认框，同意即执行、拒绝即终止；客户端不支持 elicitation 时改由应用内原生确认窗口（置顶弹出、超时或关窗即拒绝、多个请求排队逐个确认）接管；仅在设置中显式开启“允许 AI 自我确认”后才回退到一次性确认令牌流程；`mcp.json` 设 `"require_human_confirmation": true` 可强制只接受人工确认（elicitation 或原生窗口）。所有路径都写审计，并记录走的是哪条路径。
 - **DNS 反绑加固**：服务器校验每个请求的 Host 头，仅接受回环地址与 `mcp.json` `"allowed_hosts"` 里配置的隧道域名（如 `"allowed_hosts": ["abc.trycloudflare.com"]`），其余一律 403，从根上挡住浏览器 DNS 重绑定页面。
 - **服务自检与 OAuth 管理**：`get_server_status` 报告内核连通性、运行时长与近 15 分钟活跃 MCP 会话数；`list_oauth_clients` / `revoke_oauth_client`（需二次确认）可查看并吊销动态注册的 OAuth 客户端及其全部令牌。
 - **OAuth 2.1 授权服务器**（默认关闭，`mcp.json` 中 `oauth_enabled: true` 开启）：动态客户端注册（RFC 7591）、授权码 + PKCE S256、刷新令牌轮换（RFC 6749/7636），让 ChatGPT 工作区等只支持 OAuth 的云端客户端也能接入。
@@ -70,7 +70,7 @@ Windows 安装包已内置 clash-verge-cli，装好后位于安装目录的 `res
 | :--- | :--- |
 | `enabled` / `port` | 启用开关与监听端口（对应设置页） |
 | `token` | Bearer 令牌（设置页可重新生成） |
-| `require_confirmation` | 破坏性操作是否需要确认令牌（默认开） |
+| `require_confirmation` | 破坏性操作是否需要用户确认（默认开） |
 | `oauth_enabled` | 是否提供 OAuth 2.1 端点（默认关，仅当接入 ChatGPT 等云端客户端时开启） |
 | `read_only` | 只读模式（默认关），开启后所有写入类工具一律拒绝 |
 

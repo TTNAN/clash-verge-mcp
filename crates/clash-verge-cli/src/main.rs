@@ -52,8 +52,10 @@ EXAMPLES:
     clash-verge-cli list_custom_rules
     clash-verge-cli add_custom_rule '{{\"rule\": \"DOMAIN-SUFFIX,example.com,DIRECT\", \"position\": \"first\"}}'
 
-Write tools marked as needing confirmation return a single-use token; pass it
-to confirm_action to execute, or cancel_action to discard."
+Write tools marked as needing confirmation ask the user first (client prompt
+or app dialog). When 'AI self-confirm' is enabled in settings they instead
+return a single-use token; pass it to confirm_action to execute, or
+cancel_action to discard."
     );
 }
 
