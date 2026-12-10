@@ -178,9 +178,9 @@
         "clientConfig": "Client Config",
         "clientConfigHint": "Copy a ready-made MCP client config (current address and token); for ChatGPT connectors copy the server URL and enable OAuth",
         "disabledGroups": "Disabled tool groups",
-        "disabledGroupsHint": "Reject entire groups of tools; they are also hidden from the tool list",
+        "disabledGroupsHint": "Reject entire groups of tools; they are also hidden from the tool list. Saving restarts the server, dropping live sessions and pending confirmations",
         "allowedHosts": "Tunnel domain allowlist",
-        "allowedHostsHint": "Reverse-tunnel domains allowed in the Host header (comma-separated); others get a 403 from the DNS-rebinding guard"
+        "allowedHostsHint": "Reverse-tunnel domains allowed in the Host header (comma-separated; full tunnel URLs work too). Others get a 403 from the DNS-rebinding guard. Saving restarts the server, dropping live sessions and pending confirmations"
       },
       "statuses": {
         "listening": "Listening at {{addr}}",

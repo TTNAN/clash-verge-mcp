@@ -1263,7 +1263,9 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
                 .ok_or_else(|| anyhow::anyhow!("scene tools are not available in this build"))?;
             let mut scenes = store.load()?;
             let removed = scenes.remove(name.as_str()).is_some();
-            store.save(&scenes)?;
+            if removed {
+                store.save(&scenes)?;
+            }
             Ok(json!({ "executed": action.describe(), "deleted": removed }))
         }
         PendingAction::DeleteCustomRule(rule) => {
