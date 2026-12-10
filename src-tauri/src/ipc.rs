@@ -100,6 +100,8 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
             cmd::set_mcp_options,
             cmd::regenerate_mcp_token,
             cmd::get_mcp_audit_tail,
+            cmd::get_pending_mcp_confirmations,
+            cmd::respond_mcp_confirmation,
         ])
         .error_handling(tauri_specta::ErrorHandlingMode::Throw)
         .dangerously_cast_bigints_to_number()

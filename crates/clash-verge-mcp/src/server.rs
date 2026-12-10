@@ -40,6 +40,8 @@ struct RequestContextInfo {
     caller: Option<String>,
     /// The `mcp-session-id` header, when the client runs a session.
     session_id: Option<String>,
+    /// True when the request arrived on a non-loopback Host (reverse tunnel).
+    remote: bool,
     /// The client peer, for in-band confirmation via MCP elicitation.
     peer: Option<rmcp::service::Peer<rmcp::RoleServer>>,
 }
@@ -56,6 +58,10 @@ fn current_request_context() -> RequestContextInfo {
 }
 
 const VALID_MODES: [&str; 3] = ["rule", "global", "direct"];
+
+/// Maximum native confirmation prompts (active + waiting) at once; overflow
+/// is rejected instead of piling dialogs up.
+const CONFIRM_QUEUE_CAP: usize = 8;
 
 /// Mihomo rule types accepted by add_custom_rule (validated before touching disk).
 const VALID_RULE_TYPES: [&str; 30] = [
@@ -343,8 +349,20 @@ pub struct SharedState {
     /// When true every write tool is rejected; only queries are served.
     pub read_only: bool,
     /// Refuse destructive actions when the client cannot confirm in-band
-    /// (elicitation), instead of issuing single-use confirmation tokens.
+    /// (elicitation) and no native dialog is available, instead of issuing
+    /// single-use confirmation tokens. Accepts only the human paths.
     pub require_human_confirmation: bool,
+    /// Allow single-use confirmation tokens (AI self-confirm) when no human
+    /// confirmation channel answered. Never an automatic fallback.
+    pub allow_self_confirm: bool,
+    /// Native human-confirmation channel (the host app's dialog), when the
+    /// server runs inside the app.
+    pub human_confirmer: Option<Arc<dyn crate::HumanConfirmer>>,
+    /// Serializes native confirmation prompts: one dialog at a time.
+    pub confirm_gate: tokio::sync::Semaphore,
+    /// Number of confirmation prompts active or waiting; bounded by
+    /// [`CONFIRM_QUEUE_CAP`].
+    pub confirm_queue: std::sync::atomic::AtomicUsize,
     /// How long an elicitation dialog waits for the user before the action
     /// is rejected as unanswered.
     pub elicitation_timeout: std::time::Duration,
@@ -1524,34 +1542,163 @@ impl ClashVergeMcp {
         }
         // In-band confirmation first: when the client advertises elicitation,
         // ask it directly and execute on accept. Only a capability gap falls
-        // back to the token flow below; a decline, a timeout or a transport
+        // through to the paths below; a decline, a timeout or a transport
         // failure rejects the action without issuing a token.
         if let Some(outcome) = self.try_elicit_confirmation(tool, args, &action).await {
             return outcome;
         }
-        if self.state.require_human_confirmation {
-            self.state.audit(
-                tool,
-                args,
-                "rejected",
-                Some("client cannot confirm in-band; require_human_confirmation is on"),
-            );
-            return err(
-                "this server requires in-band human confirmation (require_human_confirmation) and your MCP client does not support elicitation, so the destructive action was refused",
-            );
+        // Second path: the app's native confirmation dialog, when the server
+        // runs inside the app. One prompt at a time; timeout or dismissal
+        // rejects, never a token.
+        if let Some(confirmer) = self.state.human_confirmer.clone() {
+            return self.native_confirm(tool, args, &action, confirmer).await;
         }
-        let token = self.state.confirmations.register(
-            action.clone(),
-            self.state.confirmation_ttl,
-            current_request_context().session_id,
-        );
-        ok(json!({
-            "confirmation_required": true,
-            "action": action.describe(),
-            "token": token,
-            "expires_in_secs": self.state.confirmation_ttl.as_secs(),
-            "how_to_confirm": "call confirm_action with this token",
-        }))
+        // Last path: single-use tokens, only when the user explicitly enabled
+        // AI self-confirm; require_human_confirmation accepts the human paths
+        // only, so it skips tokens even then.
+        if self.state.allow_self_confirm && !self.state.require_human_confirmation {
+            let token = self.state.confirmations.register(
+                action.clone(),
+                self.state.confirmation_ttl,
+                current_request_context().session_id,
+            );
+            return ok(json!({
+                "confirmation_required": true,
+                "action": action.describe(),
+                "token": token,
+                "expires_in_secs": self.state.confirmation_ttl.as_secs(),
+                "how_to_confirm": "call confirm_action with this token",
+            }));
+        }
+        let reason = if self.state.require_human_confirmation {
+            "client cannot confirm in-band (no elicitation), no native confirmation dialog is available, and require_human_confirmation is on"
+        } else {
+            "client cannot confirm in-band (no elicitation), no native confirmation dialog is available, and AI self-confirm (allow_self_confirm) is off"
+        };
+        self.state.audit(tool, args, "rejected", Some(reason));
+        err(format!(
+            "the destructive action was refused: {reason}; action: {}",
+            action.describe()
+        ))
+    }
+
+    /// Native-dialog confirmation: serialize prompts one at a time with a
+    /// bounded waiting queue, time them out to a rejection and close the
+    /// prompt when the MCP task goes away mid-ask.
+    async fn native_confirm(
+        &self,
+        tool: &str,
+        args: &str,
+        action: &PendingAction,
+        confirmer: Arc<dyn crate::HumanConfirmer>,
+    ) -> Result<CallToolResult, McpError> {
+        use std::sync::atomic::Ordering;
+        let depth = self.state.confirm_queue.fetch_add(1, Ordering::SeqCst);
+        if depth >= CONFIRM_QUEUE_CAP {
+            self.state.confirm_queue.fetch_sub(1, Ordering::SeqCst);
+            self.state
+                .audit(tool, args, "rejected", Some("confirmation queue full"));
+            return err(format!(
+                "too many confirmation prompts are already waiting ({CONFIRM_QUEUE_CAP}); answer the open dialog first: {}",
+                action.describe()
+            ));
+        }
+        // Returns the queue slot on drop, however this future ends.
+        struct QueueSlot<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for QueueSlot<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _slot = QueueSlot(&self.state.confirm_queue);
+        let _permit = self
+            .state
+            .confirm_gate
+            .acquire()
+            .await
+            .map_err(|_| McpError::internal_error("confirmation gate closed", None))?;
+
+        let ctx = current_request_context();
+        let client = ctx
+            .peer
+            .as_ref()
+            .and_then(|peer| peer.peer_info().map(|info| info.client_info.name.clone()));
+        let request = crate::HumanConfirmRequest {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            tool: tool.to_string(),
+            args: args.to_string(),
+            description: action.describe(),
+            client,
+            caller: ctx.caller.clone().unwrap_or_else(|| "unknown".to_string()),
+            remote: ctx.remote,
+            timeout_secs: self.state.elicitation_timeout.as_secs(),
+        };
+        // Drop guard: if this task dies mid-prompt (session disconnect,
+        // server restart) or the wait times out, close the native dialog.
+        struct ConfirmGuard {
+            confirmer: Arc<dyn crate::HumanConfirmer>,
+            id: String,
+            open: bool,
+        }
+        impl Drop for ConfirmGuard {
+            fn drop(&mut self) {
+                if self.open {
+                    self.confirmer.cancel(&self.id);
+                }
+            }
+        }
+        let mut guard = ConfirmGuard {
+            confirmer: Arc::clone(&confirmer),
+            id: request.id.clone(),
+            open: true,
+        };
+        let outcome = match tokio::time::timeout(self.state.elicitation_timeout, confirmer.confirm(request)).await {
+            Ok(outcome) => {
+                // Resolved: no need to close the prompt.
+                guard.open = false;
+                outcome
+            }
+            // Timed out: the guard stays open so its drop closes the prompt.
+            Err(_) => crate::ConfirmOutcome::Timeout,
+        };
+        drop(guard);
+        match outcome {
+            crate::ConfirmOutcome::Allowed => match execute_action(&self.state, action).await {
+                Ok(value) => {
+                    self.state.audit(tool, args, "ok", Some("confirmed via native dialog"));
+                    ok(json!({ "ok": true, "result": value, "confirmed": "native" }))
+                }
+                Err(e) => {
+                    self.state.audit(tool, args, "error", Some(&e.to_string()));
+                    Err(internal(tool, e))
+                }
+            },
+            crate::ConfirmOutcome::Denied => {
+                self.state
+                    .audit(tool, args, "rejected", Some("declined via native dialog"));
+                err(format!("action declined by the user: {}", action.describe()))
+            }
+            crate::ConfirmOutcome::Timeout => {
+                self.state
+                    .audit(tool, args, "rejected", Some("native dialog timed out"));
+                err(format!(
+                    "confirmation dialog got no answer in time, so the action was NOT executed: {}",
+                    action.describe()
+                ))
+            }
+            crate::ConfirmOutcome::Cancelled => {
+                self.state.audit(
+                    tool,
+                    args,
+                    "rejected",
+                    Some("confirmation cancelled: MCP session or server went away"),
+                );
+                err(format!(
+                    "confirmation was cancelled because the session or server went away, so the action was NOT executed: {}",
+                    action.describe()
+                ))
+            }
+        }
     }
 
     /// Shared read-only flow: call the core, audit the outcome.
@@ -3171,7 +3318,8 @@ impl ClashVergeMcp {
         let description = action.describe();
         match execute_action(&self.state, &action).await {
             Ok(value) => {
-                self.state.audit("confirm_action", &description, "ok", None);
+                self.state
+                    .audit("confirm_action", &description, "ok", Some("confirmed via token"));
                 ok(json!({ "ok": true, "result": value }))
             }
             Err(e) => {
@@ -3273,9 +3421,15 @@ impl ServerHandler for ClashVergeMcp {
                     .get("mcp-session-id")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
+                let remote = parts
+                    .headers
+                    .get(axum::http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|host| !crate::oauth::is_loopback_authority(host));
                 RequestContextInfo {
                     caller,
                     session_id,
+                    remote,
                     ..Default::default()
                 }
             })

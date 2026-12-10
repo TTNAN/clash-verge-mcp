@@ -1,0 +1,6 @@
+{
+  "identifier": "mcp-confirm-capability",
+  "description": "minimal permissions for the MCP confirmation window",
+  "windows": ["mcp-confirm"],
+  "permissions": ["core:event:default"]
+}

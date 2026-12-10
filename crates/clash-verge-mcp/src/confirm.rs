@@ -225,3 +225,53 @@ mod tests {
         ));
     }
 }
+
+/// One human-confirmation request shown outside the MCP client (the app's
+/// native dialog). `id` is random and answerable exactly once.
+#[derive(Debug, Clone)]
+pub struct HumanConfirmRequest {
+    /// Random id of this prompt; answers reference it and are honored once.
+    pub id: String,
+    /// Tool that wants to run (e.g. "restart_core").
+    pub tool: String,
+    /// Raw JSON arguments the client sent.
+    pub args: String,
+    /// Human-readable description of the pending action.
+    pub description: String,
+    /// The MCP client's self-reported name (clientInfo), when known.
+    pub client: Option<String>,
+    /// Caller identity: `static-token` or `oauth:<client_id>`.
+    pub caller: String,
+    /// True when the request arrived on a non-loopback Host (reverse tunnel).
+    pub remote: bool,
+    /// Seconds before the prompt times out to a rejection (the server's
+    /// elicitation timeout); the dialog shows it as a countdown.
+    pub timeout_secs: u64,
+}
+
+/// How a native human-confirmation prompt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    /// The user explicitly allowed the action.
+    Allowed,
+    /// The user explicitly denied it (including dismissing the dialog).
+    Denied,
+    /// No answer before the timeout.
+    Timeout,
+    /// The prompting side went away: MCP session dropped or server stopped.
+    Cancelled,
+}
+
+/// A human-approval channel outside the MCP client: the app's native
+/// confirmation dialog. Implemented by the host application; headless
+/// builds (CLI) have none and fall back to explicit token mode only.
+#[async_trait::async_trait]
+pub trait HumanConfirmer: Send + Sync {
+    /// Ask the human once, resolving to how the prompt ended. Implementations
+    /// must resolve every request exactly once.
+    async fn confirm(&self, request: HumanConfirmRequest) -> ConfirmOutcome;
+    /// The prompting task went away before an answer (session disconnect,
+    /// server restart, server-side timeout): close the prompt for `id` if it
+    /// is still open. Default no-op for confirmers without visible UI.
+    fn cancel(&self, _id: &str) {}
+}

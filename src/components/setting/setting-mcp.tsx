@@ -136,6 +136,21 @@ const GROUP_LABEL_KEYS = {
   network: 'settings.sections.mcp.groups.network',
 } as const
 
+const CONFIRM_MODE_IDS = ['native', 'token', 'strict'] as const
+type ConfirmMode = (typeof CONFIRM_MODE_IDS)[number]
+
+const CONFIRM_MODE_LABEL_KEYS = {
+  native: 'settings.sections.mcp.confirmModes.native',
+  token: 'settings.sections.mcp.confirmModes.token',
+  strict: 'settings.sections.mcp.confirmModes.strict',
+} as const
+
+const CONFIRM_MODE_HINT_KEYS = {
+  native: 'settings.sections.mcp.confirmModeHints.native',
+  token: 'settings.sections.mcp.confirmModeHints.token',
+  strict: 'settings.sections.mcp.confirmModeHints.strict',
+} as const
+
 interface Props {
   onError: (err: Error) => void
 }
@@ -152,6 +167,13 @@ const SettingMcp = ({ onError }: Props) => {
   const [confirmRegenerate, setConfirmRegenerate] = useState(false)
   const [portText, setPortText] = useState('')
   const [hostsText, setHostsText] = useState('')
+  const confirmMode: ConfirmMode = state
+    ? state.require_human_confirmation
+      ? 'strict'
+      : state.allow_self_confirm
+        ? 'token'
+        : 'native'
+    : 'native'
   const [toolsOpen, setToolsOpen] = useState(false)
   const [auditFilter, setAuditFilter] = useState('')
   const [auditOutcome, setAuditOutcome] = useState('all')
@@ -247,6 +269,7 @@ const SettingMcp = ({ onError }: Props) => {
           | 'require_human_confirmation'
           | 'disabled_tool_groups'
           | 'allowed_hosts'
+          | 'allow_self_confirm'
         >
       >,
     ) => {
@@ -259,6 +282,7 @@ const SettingMcp = ({ onError }: Props) => {
         merged.require_human_confirmation,
         merged.disabled_tool_groups,
         merged.allowed_hosts,
+        merged.allow_self_confirm,
       )
       setState(next)
       showNotice.success('settings.sections.mcp.feedback.updated', 1000)
@@ -437,33 +461,28 @@ const SettingMcp = ({ onError }: Props) => {
       </SettingItem>
 
       <SettingItem
-        data-setting-target="settings.sections.mcp.toggles.humanConfirm"
-        label={t('settings.sections.mcp.toggles.humanConfirm')}
-        secondary={t('settings.sections.mcp.toggles.humanConfirmHint')}
+        data-setting-target="settings.sections.mcp.fields.confirmMode"
+        label={t('settings.sections.mcp.fields.confirmMode')}
+        secondary={t(CONFIRM_MODE_HINT_KEYS[confirmMode])}
       >
-        <GuardState
-          value={state?.require_human_confirmation ?? false}
-          valueProps="checked"
-          onCatch={onError}
-          onFormat={switchChangeValue}
-          onChange={(v) => {
-            setState((prev) =>
-              prev ? { ...prev, require_human_confirmation: v } : prev,
-            )
-          }}
-          onGuard={async (v) => {
-            try {
-              await applyOptions({ require_human_confirmation: v })
-            } catch (err) {
-              setState((prev) =>
-                prev ? { ...prev, require_human_confirmation: !v } : prev,
-              )
-              throw err
-            }
+        <Select
+          size="small"
+          sx={{ width: 220 }}
+          value={confirmMode}
+          onChange={(e) => {
+            const mode = e.target.value as ConfirmMode
+            applyOptions({
+              require_human_confirmation: mode === 'strict',
+              allow_self_confirm: mode === 'token',
+            }).catch(onError)
           }}
         >
-          <Switch edge="end" />
-        </GuardState>
+          {CONFIRM_MODE_IDS.map((mode) => (
+            <MenuItem key={mode} value={mode}>
+              {t(CONFIRM_MODE_LABEL_KEYS[mode])}
+            </MenuItem>
+          ))}
+        </Select>
       </SettingItem>
 
       <SettingItem

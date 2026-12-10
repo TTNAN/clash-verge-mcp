@@ -189,7 +189,7 @@ export const commands = {
   /**  Apply enable/port changes; restarts (or stops) the server in place. */
   setMcpConfig: (enabled: boolean, port: number) =>
     __TAURI_INVOKE<McpStateView_Serialize>('set_mcp_config', { enabled, port }),
-  /**  Apply the oauth/confirmation/read-only switches plus tool-group, human-confirmation and tunnel settings; restarts the server when running. */
+  /**  Apply the oauth/confirmation/read-only switches plus tool-group, human-confirmation, self-confirm and tunnel settings; restarts the server when running. */
   setMcpOptions: (
     oauthEnabled: boolean,
     requireConfirmation: boolean,
@@ -197,6 +197,7 @@ export const commands = {
     requireHumanConfirmation: boolean,
     disabledToolGroups: string[],
     allowedHosts: string[],
+    allowSelfConfirm: boolean,
   ) =>
     __TAURI_INVOKE<McpStateView_Serialize>('set_mcp_options', {
       oauthEnabled,
@@ -205,6 +206,7 @@ export const commands = {
       requireHumanConfirmation,
       disabledToolGroups,
       allowedHosts,
+      allowSelfConfirm,
     }),
   /**  Generate a fresh bearer token and restart the server if running. */
   regenerateMcpToken: () =>
@@ -220,6 +222,12 @@ export const commands = {
       tool,
       outcome,
     }),
+  /**  Pending native confirmation prompts; pulled by the confirmation window on load. */
+  getPendingMcpConfirmations: () =>
+    __TAURI_INVOKE<McpConfirmRequestView_Serialize[]>('get_pending_mcp_confirmations'),
+  /**  Answer a pending confirmation prompt. Only the dedicated confirmation window may call this; each id answers exactly once. */
+  respondMcpConfirmation: (id: string, approved: boolean) =>
+    __TAURI_INVOKE<null>('respond_mcp_confirmation', { id, approved }),
 }
 
 /* Types */
@@ -665,6 +673,35 @@ export type McpAuditEntryView_Serialize = {
   detail?: string
 }
 
+/**  One pending native confirmation prompt, shown in the confirm window. */
+export type McpConfirmRequestView =
+  | McpConfirmRequestView_Serialize
+  | McpConfirmRequestView_Deserialize
+
+/**  One pending native confirmation prompt, shown in the confirm window. */
+export type McpConfirmRequestView_Deserialize = {
+  id: string
+  tool: string
+  args: string
+  description: string
+  client?: string | null
+  caller: string
+  remote: boolean
+  timeout_secs: number
+}
+
+/**  One pending native confirmation prompt, shown in the confirm window. */
+export type McpConfirmRequestView_Serialize = {
+  id: string
+  tool: string
+  args: string
+  description: string
+  client: string | null
+  caller: string
+  remote: boolean
+  timeout_secs: number
+}
+
 /**  MCP status snapshot for the settings page. */
 export type McpStateView = McpStateView_Serialize | McpStateView_Deserialize
 
@@ -688,6 +725,8 @@ export type McpStateView_Deserialize = {
   disabled_tool_groups: string[]
   /**  Reverse-tunnel domains the server accepts in the Host header. */
   allowed_hosts: string[]
+  /**  Allow AI clients to self-confirm via one-time tokens when no human confirmation channel answered. */
+  allow_self_confirm: boolean
 }
 
 /**  MCP status snapshot for the settings page. */
@@ -710,6 +749,8 @@ export type McpStateView_Serialize = {
   disabled_tool_groups: string[]
   /**  Reverse-tunnel domains the server accepts in the Host header. */
   allowed_hosts: string[]
+  /**  Allow AI clients to self-confirm via one-time tokens when no human confirmation channel answered. */
+  allow_self_confirm: boolean
 }
 
 export type NetworkInterfaceView =

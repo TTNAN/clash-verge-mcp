@@ -1439,6 +1439,26 @@ export interface TranslationResources {
             toolPlaceholder: string
           }
           banner: string
+          confirmDialog: {
+            allow: string
+            callerToken: string
+            clientUnknown: string
+            deny: string
+            remoteWarning: string
+            timeoutHint: string
+            title: string
+            waiting: string
+          }
+          confirmModeHints: {
+            native: string
+            strict: string
+            token: string
+          }
+          confirmModes: {
+            native: string
+            strict: string
+            token: string
+          }
           confirmRegenerate: {
             message: string
             title: string
@@ -1458,6 +1478,7 @@ export interface TranslationResources {
             auditEmpty: string
             clientConfig: string
             clientConfigHint: string
+            confirmMode: string
             disabledGroups: string
             disabledGroupsHint: string
             port: string
@@ -1482,8 +1503,6 @@ export interface TranslationResources {
             confirmation: string
             confirmationHint: string
             enable: string
-            humanConfirm: string
-            humanConfirmHint: string
             oauth: string
             oauthHint: string
             readOnly: string

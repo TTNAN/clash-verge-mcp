@@ -162,9 +162,7 @@
         "confirmation": "Require Confirmation",
         "confirmationHint": "Destructive and write tools return a one-time token that must be confirmed",
         "readOnly": "Read-Only Mode",
-        "readOnlyHint": "Only query tools work; every write is rejected. For untrusted clients",
-        "humanConfirm": "Require in-client confirmation",
-        "humanConfirmHint": "Clients without elicitation support are refused destructive actions; no fallback token is issued"
+        "readOnlyHint": "Only query tools work; every write is rejected. For untrusted clients"
       },
       "fields": {
         "port": "Listen Port",
@@ -180,7 +178,8 @@
         "disabledGroups": "Disabled tool groups",
         "disabledGroupsHint": "Reject entire groups of tools; they are also hidden from the tool list. Saving restarts the server, dropping live sessions and pending confirmations",
         "allowedHosts": "Tunnel domain allowlist",
-        "allowedHostsHint": "Reverse-tunnel domains allowed in the Host header (comma-separated; full tunnel URLs work too). Others get a 403 from the DNS-rebinding guard. Saving restarts the server, dropping live sessions and pending confirmations"
+        "allowedHostsHint": "Reverse-tunnel domains allowed in the Host header (comma-separated; full tunnel URLs work too). Others get a 403 from the DNS-rebinding guard. Saving restarts the server, dropping live sessions and pending confirmations",
+        "confirmMode": "Destructive action confirmation"
       },
       "statuses": {
         "listening": "Listening at {{addr}}",
@@ -227,6 +226,26 @@
         "write": "Write",
         "destructive": "Destructive",
         "network": "Network"
+      },
+      "confirmModes": {
+        "native": "Native app dialog (default)",
+        "token": "AI self-confirm (one-time tokens)",
+        "strict": "Human confirmation only"
+      },
+      "confirmModeHints": {
+        "native": "Clients without elicitation get a native app dialog for you to allow or deny",
+        "token": "When no human channel answered, a one-time token is issued so the AI client can confirm itself (riskier)",
+        "strict": "Only human confirmation (elicitation or the native dialog) is accepted; everything else is refused"
+      },
+      "confirmDialog": {
+        "title": "MCP action confirmation",
+        "remoteWarning": "This request comes from a remote client (via a tunnel). Allow with care.",
+        "clientUnknown": "Unknown client",
+        "callerToken": "local token client",
+        "timeoutHint": "Automatically denied in {{secs}}s without an answer",
+        "allow": "Allow",
+        "deny": "Deny",
+        "waiting": "Waiting for a confirmation request…"
       }
     }
   },

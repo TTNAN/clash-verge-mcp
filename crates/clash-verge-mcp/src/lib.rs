@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use audit::AuditLog;
 pub use auth::normalize_allowed_host;
-pub use confirm::{ConfirmationStore, PendingAction, TakeOutcome};
+pub use confirm::{ConfirmOutcome, ConfirmationStore, HumanConfirmRequest, HumanConfirmer, PendingAction, TakeOutcome};
 pub use oauth::OAuthServer;
 pub use scenes::{Scene, SceneStore};
 
@@ -122,11 +122,17 @@ pub struct McpConfig {
     #[serde(default)]
     pub disabled_tool_groups: Vec<String>,
     /// Refuse destructive actions when the client cannot confirm in-band
-    /// (MCP elicitation): instead of falling back to single-use confirmation
-    /// tokens, the action is rejected outright. For setups where a human
-    /// must approve every destructive call in the client UI.
+    /// (MCP elicitation) and no native confirmation dialog is available,
+    /// instead of falling back to single-use confirmation tokens. Accepts
+    /// only the human confirmation paths (elicitation / native dialog).
     #[serde(default)]
     pub require_human_confirmation: bool,
+    /// Allow AI clients to self-confirm destructive actions with single-use
+    /// tokens when no human confirmation channel is available. Defaults to
+    /// false: the token flow is never an automatic fallback, it must be
+    /// explicitly enabled.
+    #[serde(default)]
+    pub allow_self_confirm: bool,
     /// Seconds an in-band elicitation dialog waits for the user before the
     /// action is rejected as unanswered.
     #[serde(default = "default_elicitation_timeout_secs")]
@@ -159,6 +165,7 @@ impl Default for McpConfig {
             read_only: false,
             disabled_tool_groups: Vec::new(),
             require_human_confirmation: false,
+            allow_self_confirm: false,
             elicitation_timeout_secs: default_elicitation_timeout_secs(),
             allowed_hosts: Vec::new(),
         }
@@ -284,6 +291,19 @@ pub async fn start(
     config: McpConfig,
     audit: Option<&std::path::Path>,
 ) -> Result<McpServerHandle> {
+    start_with_confirmer(core, verge, config, audit, None).await
+}
+
+/// Start the server with a native human-confirmation channel (the host app's
+/// dialog). Headless callers pass None and keep elicitation + the explicit
+/// token mode only.
+pub async fn start_with_confirmer(
+    core: Arc<dyn CoreApi>,
+    verge: Option<Arc<dyn VergeApi>>,
+    config: McpConfig,
+    audit: Option<&std::path::Path>,
+    human_confirmer: Option<Arc<dyn HumanConfirmer>>,
+) -> Result<McpServerHandle> {
     if config.token.is_empty() {
         anyhow::bail!("MCP bearer token must not be empty");
     }
@@ -317,6 +337,10 @@ pub async fn start(
         read_only: config.read_only,
         disabled_tool_groups: config.disabled_tool_groups.clone(),
         require_human_confirmation: config.require_human_confirmation,
+        allow_self_confirm: config.allow_self_confirm,
+        human_confirmer,
+        confirm_gate: tokio::sync::Semaphore::new(1),
+        confirm_queue: std::sync::atomic::AtomicUsize::new(0),
         elicitation_timeout: std::time::Duration::from_secs(config.elicitation_timeout_secs.max(1)),
         undo: std::sync::Mutex::new(std::collections::HashMap::new()),
         oauth: config.oauth_enabled.then(|| Arc::clone(&oauth)),

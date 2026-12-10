@@ -162,9 +162,7 @@
         "confirmation": "寫入需確認",
         "confirmationHint": "破壞性與寫入類工具會回傳一次性權杖，需確認後才執行",
         "readOnly": "唯讀模式",
-        "readOnlyHint": "僅允許查詢工具，所有寫入一律拒絕。用於不可信任用戶端",
-        "humanConfirm": "強制用戶端內確認",
-        "humanConfirmHint": "不支援 elicitation 的用戶端一律拒絕破壞性操作，不發放後備確認權杖"
+        "readOnlyHint": "僅允許查詢工具，所有寫入一律拒絕。用於不可信任用戶端"
       },
       "fields": {
         "port": "監聽埠",
@@ -180,7 +178,8 @@
         "disabledGroups": "停用工具組",
         "disabledGroupsHint": "整組拒絕對應類別的工具，並同時從工具清單隱藏。儲存後伺服器會重新啟動，進行中的連線與待確認的操作會中斷",
         "allowedHosts": "隧道網域白名單",
-        "allowedHostsHint": "經反向隧道存取時填寫隧道網域（逗號分隔，直接貼上完整網址也可以），否則 DNS 重新綁定防護會拒絕請求。儲存後伺服器會重新啟動，進行中的連線與待確認的操作會中斷"
+        "allowedHostsHint": "經反向隧道存取時填寫隧道網域（逗號分隔，直接貼上完整網址也可以），否則 DNS 重新綁定防護會拒絕請求。儲存後伺服器會重新啟動，進行中的連線與待確認的操作會中斷",
+        "confirmMode": "破壞性操作確認方式"
       },
       "statuses": {
         "listening": "監聽中：{{addr}}",
@@ -227,6 +226,26 @@
         "write": "寫入",
         "destructive": "破壞性",
         "network": "連網"
+      },
+      "confirmModes": {
+        "native": "應用程式內對話框（預設）",
+        "token": "AI 自我確認（一次性權杖）",
+        "strict": "僅人工確認"
+      },
+      "confirmModeHints": {
+        "native": "不支援 elicitation 的用戶端會彈出應用程式內對話框，由你手動放行或拒絕",
+        "token": "無人工確認通道時發放一次性權杖，AI 用戶端可自行確認（風險較高）",
+        "strict": "只接受 elicitation 或應用程式內對話框的人工確認，其他一律拒絕"
+      },
+      "confirmDialog": {
+        "title": "MCP 操作確認",
+        "remoteWarning": "此請求來自遠端用戶端（經隧道連線），請謹慎放行",
+        "clientUnknown": "未知用戶端",
+        "callerToken": "本機權杖用戶端",
+        "timeoutHint": "{{secs}} 秒內未操作將自動拒絕",
+        "allow": "允許",
+        "deny": "拒絕",
+        "waiting": "等待確認請求…"
       }
     }
   },

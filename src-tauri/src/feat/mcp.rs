@@ -363,11 +363,12 @@ async fn launch(mut config: McpConfig) -> Result<clash_verge_mcp::McpServerHandl
     if config.scenes_path.is_none() {
         config.scenes_path = dirs::app_home_dir().ok().map(|dir| dir.join("mcp-scenes.json"));
     }
-    clash_verge_mcp::start(
+    clash_verge_mcp::start_with_confirmer(
         Arc::new(MihomoCoreApi),
         Some(Arc::new(VergeAppApi)),
         config,
         audit_path.as_deref(),
+        Some(Arc::new(NativeConfirmer)),
     )
     .await
 }
@@ -446,6 +447,8 @@ pub struct McpStateView {
     pub disabled_tool_groups: Vec<String>,
     /// Reverse-tunnel domains the server accepts in the Host header.
     pub allowed_hosts: Vec<String>,
+    /// Allow AI clients to self-confirm via one-time tokens when no human confirmation channel answered.
+    pub allow_self_confirm: bool,
 }
 
 /// One parsed line of the JSONL audit log.
@@ -480,6 +483,7 @@ async fn state_with(config: McpConfig) -> McpStateView {
         require_human_confirmation: config.require_human_confirmation,
         disabled_tool_groups: config.disabled_tool_groups.clone(),
         allowed_hosts: config.allowed_hosts.clone(),
+        allow_self_confirm: config.allow_self_confirm,
     }
 }
 
@@ -504,6 +508,7 @@ pub async fn apply_mcp_config(enabled: bool, port: u16) -> Result<McpStateView> 
     let old_token = guard.as_ref().map(|(token, _)| token.clone());
     if let Some((_, handle)) = guard.take() {
         handle.stop().await;
+        cancel_all_pending();
     }
     if enabled {
         if old_token.as_deref() != Some(config.token.as_str()) {
@@ -562,6 +567,7 @@ pub async fn apply_mcp_options(
     require_human_confirmation: bool,
     disabled_tool_groups: Vec<String>,
     allowed_hosts: Vec<String>,
+    allow_self_confirm: bool,
 ) -> Result<McpStateView> {
     let old_config = load_or_create_config()?;
     let mut config = old_config.clone();
@@ -578,12 +584,14 @@ pub async fn apply_mcp_options(
     config.require_human_confirmation = require_human_confirmation;
     config.disabled_tool_groups = disabled_tool_groups;
     config.allowed_hosts = allowed_hosts;
+    config.allow_self_confirm = allow_self_confirm;
     save_config(&config)?;
 
     let token = config.token.clone();
     let mut guard = handle_slot().lock().await;
     if let Some((_, handle)) = guard.take() {
         handle.stop().await;
+        cancel_all_pending();
         match launch(config).await {
             Ok(handle) => {
                 *guard = Some((token, handle));
@@ -636,6 +644,7 @@ pub async fn regenerate_mcp_token() -> Result<McpStateView> {
     let mut guard = handle_slot().lock().await;
     if let Some((_, handle)) = guard.take() {
         handle.stop().await;
+        cancel_all_pending();
         let handle = launch(config).await?;
         *guard = Some((token, handle));
     }
@@ -764,4 +773,180 @@ async fn save_merge_mapping(mapping: &serde_yaml_ng::Mapping) -> Result<serde_js
         anyhow::bail!("core rejected the updated rules and the file was rolled back: {outcome}");
     }
     Ok(serde_json::json!({ "applied": true, "persisted": true }))
+}
+
+// ---- Native confirmation dialog (HumanConfirmer over a Tauri window) ----
+
+/// One pending native confirmation prompt, shown in the confirm window.
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+pub struct McpConfirmRequestView {
+    pub id: String,
+    pub tool: String,
+    pub args: String,
+    pub description: String,
+    pub client: Option<String>,
+    pub caller: String,
+    pub remote: bool,
+    pub timeout_secs: u64,
+}
+
+impl From<&clash_verge_mcp::HumanConfirmRequest> for McpConfirmRequestView {
+    fn from(req: &clash_verge_mcp::HumanConfirmRequest) -> Self {
+        Self {
+            id: req.id.clone(),
+            tool: req.tool.clone(),
+            args: req.args.clone(),
+            description: req.description.clone(),
+            client: req.client.clone(),
+            caller: req.caller.clone(),
+            remote: req.remote,
+            timeout_secs: req.timeout_secs,
+        }
+    }
+}
+
+type PendingConfirmMap = std::collections::HashMap<String, (McpConfirmRequestView, tokio::sync::oneshot::Sender<bool>)>;
+
+/// Answers awaited by in-flight confirm() calls, keyed by request id. Every
+/// id is answerable exactly once: answering removes the entry.
+static CONFIRM_PENDING: OnceLock<Arc<std::sync::Mutex<PendingConfirmMap>>> = OnceLock::new();
+
+fn confirm_pending() -> &'static Arc<std::sync::Mutex<PendingConfirmMap>> {
+    CONFIRM_PENDING.get_or_init(|| Arc::new(std::sync::Mutex::new(PendingConfirmMap::new())))
+}
+
+const CONFIRM_WINDOW_LABEL: &str = "mcp-confirm";
+
+/// The app's native confirmation dialog: shows one prompt (the server
+/// serializes them) in a dedicated always-on-top window and waits for the
+/// answer that window sends through respond_mcp_confirmation. No HTTP/MCP
+/// path can answer a prompt.
+pub struct NativeConfirmer;
+
+#[async_trait::async_trait]
+impl clash_verge_mcp::HumanConfirmer for NativeConfirmer {
+    async fn confirm(&self, request: clash_verge_mcp::HumanConfirmRequest) -> clash_verge_mcp::ConfirmOutcome {
+        use clash_verge_mcp::ConfirmOutcome;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let view = McpConfirmRequestView::from(&request);
+        confirm_pending()
+            .lock()
+            .unwrap()
+            .insert(request.id.clone(), (view.clone(), tx));
+        if let Err(e) = show_confirm_window(&view) {
+            confirm_pending().lock().unwrap().remove(&request.id);
+            logging_error!(Type::Setup, "show MCP confirmation window: {e:#}");
+            return ConfirmOutcome::Cancelled;
+        }
+        match rx.await {
+            Ok(true) => ConfirmOutcome::Allowed,
+            Ok(false) => ConfirmOutcome::Denied,
+            // Sender dropped: cancelled (restart) without an answer.
+            Err(_) => ConfirmOutcome::Cancelled,
+        }
+    }
+
+    fn cancel(&self, id: &str) {
+        use tauri::Emitter as _;
+        if confirm_pending().lock().unwrap().remove(id).is_some() {
+            let app = Handle::app_handle();
+            let _ = app.emit_to(CONFIRM_WINDOW_LABEL, "mcp:confirm-cancel", id);
+            hide_confirm_window_when_idle();
+        }
+    }
+}
+
+/// Show (creating on first use) the confirmation window and deliver the
+/// request. Pops to the front even when the main window is hidden/in tray.
+fn show_confirm_window(view: &McpConfirmRequestView) -> Result<()> {
+    use tauri::{Emitter as _, Manager as _};
+    let app = Handle::app_handle();
+    if let Some(window) = app.get_webview_window(CONFIRM_WINDOW_LABEL) {
+        window.show()?;
+        let _ = window.unminimize();
+        window.set_focus()?;
+    } else {
+        let window =
+            tauri::WebviewWindowBuilder::new(app, CONFIRM_WINDOW_LABEL, tauri::WebviewUrl::App("index.html".into()))
+                .title("MCP Confirmation")
+                .inner_size(480.0, 400.0)
+                .resizable(false)
+                .always_on_top(true)
+                .center()
+                .visible(false)
+                .build()
+                .context("create MCP confirmation window")?;
+        // Closing the window denies every pending prompt and hides it.
+        window.on_window_event(move |event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                deny_all_pending();
+            }
+        });
+        let window = app
+            .get_webview_window(CONFIRM_WINDOW_LABEL)
+            .context("confirmation window missing after build")?;
+        window.show()?;
+        window.set_focus()?;
+    }
+    // The freshly created window also pulls pending prompts on load
+    // (get_pending_mcp_confirmations), so a fast emit cannot be lost.
+    app.emit_to(CONFIRM_WINDOW_LABEL, "mcp:confirm-request", view)?;
+    Ok(())
+}
+
+/// Deny every pending prompt and hide the window (window close path).
+fn deny_all_pending() {
+    let senders: Vec<_> = confirm_pending()
+        .lock()
+        .unwrap()
+        .drain()
+        .map(|(_, (_, tx))| tx)
+        .collect();
+    for tx in senders {
+        let _ = tx.send(false);
+    }
+    hide_confirm_window_when_idle();
+}
+
+/// Drop every pending answer channel (outcome: cancelled) and hide the
+/// window; used when the MCP server stops or restarts.
+pub fn cancel_all_pending() {
+    confirm_pending().lock().unwrap().clear();
+    hide_confirm_window_when_idle();
+}
+
+fn hide_confirm_window_when_idle() {
+    use tauri::Manager as _;
+    if !confirm_pending().lock().unwrap().is_empty() {
+        return;
+    }
+    if let Some(window) = Handle::app_handle().get_webview_window(CONFIRM_WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+}
+
+/// Current pending prompts, pulled by the confirmation window on load so a
+/// prompt emitted before its listener registered is never lost. The server
+/// serializes prompts one at a time, so at most one entry is visible.
+pub fn pending_confirm_requests() -> Vec<McpConfirmRequestView> {
+    confirm_pending()
+        .lock()
+        .unwrap()
+        .values()
+        .map(|(view, _)| view.clone())
+        .collect()
+}
+
+/// Answer a pending prompt; only the confirmation window may call this (the
+/// command enforces the window label). Each id answers exactly once: the
+/// entry is removed before the answer is delivered. Returns false for
+/// unknown or already-answered ids.
+pub fn answer_pending(id: &str, approved: bool) -> bool {
+    let Some((_, tx)) = confirm_pending().lock().unwrap().remove(id) else {
+        return false;
+    };
+    let _ = tx.send(approved);
+    hide_confirm_window_when_idle();
+    true
 }
