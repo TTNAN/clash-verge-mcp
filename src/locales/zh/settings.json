@@ -178,9 +178,9 @@
         "clientConfig": "客户端配置",
         "clientConfigHint": "一键复制 MCP 客户端配置（含当前地址与令牌）；ChatGPT 连接器请复制连接地址并开启 OAuth",
         "disabledGroups": "禁用工具组",
-        "disabledGroupsHint": "整组拒绝对应类别的工具，同时从工具清单中隐藏",
+        "disabledGroupsHint": "整组拒绝对应类别的工具，同时从工具清单中隐藏。保存后服务器会重启，进行中的会话与待确认的操作会中断",
         "allowedHosts": "隧道域名白名单",
-        "allowedHostsHint": "经反向隧道访问时填写隧道域名（逗号分隔），否则 DNS 重绑定防护会拒绝请求"
+        "allowedHostsHint": "经反向隧道访问时填写隧道域名（逗号分隔，直接粘贴完整地址也可以），否则 DNS 重绑定防护会拒绝请求。保存后服务器会重启，进行中的会话与待确认的操作会中断"
       },
       "statuses": {
         "listening": "监听中：{{addr}}",

@@ -1,5 +1,6 @@
 use super::CmdResult;
 use crate::cmd::StringifyErr as _;
+use crate::process::AsyncHandler;
 
 /// MCP settings snapshot for the settings page.
 #[tauri::command]
@@ -48,10 +49,14 @@ pub async fn regenerate_mcp_token() -> CmdResult<crate::feat::mcp::McpStateView>
 /// Newest `lines` audit entries (default 20), oldest first; with `tool` or `outcome` filters, rotated backups are searched too.
 #[tauri::command]
 #[specta::specta]
-pub fn get_mcp_audit_tail(
+pub async fn get_mcp_audit_tail(
     lines: Option<u32>,
     tool: Option<String>,
     outcome: Option<String>,
-) -> Vec<crate::feat::mcp::McpAuditEntryView> {
-    crate::feat::mcp::mcp_audit_tail(lines.unwrap_or(20) as usize, tool, outcome)
+) -> CmdResult<Vec<crate::feat::mcp::McpAuditEntryView>> {
+    // Reads and parses up to the live log plus its rotated backups (~16 MB
+    // worst case): keep that off the IPC thread.
+    AsyncHandler::spawn_blocking(move || crate::feat::mcp::mcp_audit_tail(lines.unwrap_or(20) as usize, tool, outcome))
+        .await
+        .stringify_err()
 }

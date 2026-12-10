@@ -22,6 +22,7 @@ use rmcp::transport::streamable_http_server::{
 use tokio_util::sync::CancellationToken;
 
 pub use audit::AuditLog;
+pub use auth::normalize_allowed_host;
 pub use confirm::{ConfirmationStore, PendingAction, TakeOutcome};
 pub use oauth::OAuthServer;
 pub use scenes::{Scene, SceneStore};

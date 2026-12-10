@@ -57,6 +57,45 @@ pub(crate) fn host_allowed(authority: &str, allowed_hosts: &[String]) -> bool {
         .any(|entry| host_part(&entry.to_ascii_lowercase()) == host)
 }
 
+/// Normalize one user-supplied `allowed_hosts` entry to the bare host form
+/// the Host-header guard compares against: scheme, userinfo, port, path and
+/// query stripped, lowercased; IPv6 literals bracketed so `host_part` still
+/// parses them. Entries that yield no usable host are rejected, naming the
+/// original text.
+pub fn normalize_allowed_host(entry: &str) -> Result<String, String> {
+    let invalid = || format!("invalid allowed_hosts entry: {entry}");
+    let trimmed = entry.trim();
+    // Strip the scheme ("https://host/path" -> "host/path").
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    // Strip path/query/fragment ("host/path" -> "host").
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("").trim();
+    // Strip userinfo ("user@host" -> "host").
+    let authority = authority.rsplit('@').next().unwrap_or("").trim();
+    // Strip the port; bracketed IPv6 keeps its inner literal.
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("").trim().to_string()
+    } else if authority.matches(':').count() > 1 {
+        authority.to_string()
+    } else {
+        authority.split(':').next().unwrap_or("").trim().to_string()
+    };
+    let host = host.to_ascii_lowercase();
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return Err(invalid());
+    }
+    // Bracket IPv6 literals: `host_part` splits bare v6 on ':' and would
+    // otherwise never match the Host header.
+    if host.contains(':') {
+        Ok(format!("[{host}]"))
+    } else {
+        Ok(host)
+    }
+}
+
 /// DNS-rebinding defense: every request must name a Host this server
 /// actually serves — a loopback authority, or a configured `allowed_hosts`
 /// entry (reverse-tunnel domains). A rebound browser page sends its own
@@ -168,7 +207,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, host_allowed, rebinding_rejection};
+    use super::{constant_time_eq, host_allowed, normalize_allowed_host, rebinding_rejection};
     use axum::http::Request;
 
     #[test]
@@ -230,5 +269,32 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"Secret"));
         assert!(!constant_time_eq(b"secret", b"secre"));
         assert!(!constant_time_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn normalizes_allowed_host_entries() {
+        // Full pasted URLs from tunnel providers collapse to the bare host.
+        assert_eq!(
+            normalize_allowed_host("https://Tunnel.Example.com/").unwrap(),
+            "tunnel.example.com"
+        );
+        assert_eq!(
+            normalize_allowed_host("https://abc.trycloudflare.com/some/path?q=1").unwrap(),
+            "abc.trycloudflare.com"
+        );
+        // Ports, userinfo and whitespace go away.
+        assert_eq!(normalize_allowed_host(" host.com:8443 ").unwrap(), "host.com");
+        assert_eq!(normalize_allowed_host("user@host.com").unwrap(), "host.com");
+        // IPv6 literals end up bracketed so `host_part` parses them back.
+        assert_eq!(normalize_allowed_host("[2001:db8::1]:8080").unwrap(), "[2001:db8::1]");
+        assert_eq!(normalize_allowed_host("2001:db8::1").unwrap(), "[2001:db8::1]");
+        // Normalized entries match the Host header through `host_allowed`.
+        let entries = vec![normalize_allowed_host("https://Tunnel.Example.com/").unwrap()];
+        assert!(host_allowed("tunnel.example.com", &entries));
+        assert!(host_allowed("tunnel.example.com:443", &entries));
+        // Garbage is rejected, naming the original entry.
+        assert!(normalize_allowed_host("https://").is_err());
+        assert!(normalize_allowed_host("   ").is_err());
+        assert!(normalize_allowed_host("evil host.com").is_err());
     }
 }

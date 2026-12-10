@@ -565,6 +565,13 @@ pub async fn apply_mcp_options(
 ) -> Result<McpStateView> {
     let old_config = load_or_create_config()?;
     let mut config = old_config.clone();
+    // Users paste full tunnel URLs here; store only the bare host the guard
+    // compares against, and reject entries that cannot be parsed.
+    let allowed_hosts = allowed_hosts
+        .iter()
+        .map(|entry| clash_verge_mcp::normalize_allowed_host(entry))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(anyhow::Error::msg)?;
     config.oauth_enabled = oauth_enabled;
     config.require_confirmation = require_confirmation;
     config.read_only = read_only;

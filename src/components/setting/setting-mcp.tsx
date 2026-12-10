@@ -186,26 +186,30 @@ const SettingMcp = ({ onError }: Props) => {
 
   // The backend filters now (searching rotated backups too), so refetch when
   // the audit filters change instead of filtering the last 50 client-side.
+  // Debounced: the fetch re-parses the log files server-side each time.
   useEffect(() => {
     let cancelled = false
-    getMcpAuditTail(
-      50,
-      auditFilter.trim() || null,
-      auditOutcome === 'all' ? null : auditOutcome,
-    )
-      .then((entries) => {
-        if (!cancelled) {
-          setAudit(
-            entries.map((entry, position) => ({
-              ...entry,
-              entryKey: `${position}-${entry.ts_unix}`,
-            })),
-          )
-        }
-      })
-      .catch((err) => onError(err))
+    const timer = setTimeout(() => {
+      getMcpAuditTail(
+        50,
+        auditFilter.trim() || null,
+        auditOutcome === 'all' ? null : auditOutcome,
+      )
+        .then((entries) => {
+          if (!cancelled) {
+            setAudit(
+              entries.map((entry, position) => ({
+                ...entry,
+                entryKey: `${position}-${entry.ts_unix}`,
+              })),
+            )
+          }
+        })
+        .catch((err) => onError(err))
+    }, 300)
     return () => {
       cancelled = true
+      clearTimeout(timer)
     }
   }, [auditFilter, auditOutcome, onError])
 
