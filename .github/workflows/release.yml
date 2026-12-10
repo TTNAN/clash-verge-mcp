@@ -107,7 +107,26 @@ jobs:
             echo "Using found update logs"
           fi
 
+          UPDATE_LOGS=$(printf '%s\n' "$UPDATE_LOGS" | sed '1{/^## v/d;}')
+
           cat > release.txt << EOF
+          ## 这个 Fork 是什么
+          
+          本仓库是 [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev) 的分支，完整保留上游全部功能，并内置了一个 **MCP（Model Context Protocol）服务器**：启动应用后，Cursor、Claude、ChatGPT 等 AI 客户端可以通过 MCP 协议，用自然语言直接管理你的 Clash——切换节点、测试延迟、管理订阅、调整系统代理。详细说明见 [README](https://github.com/TTNAN/clash-verge-rev/blob/dev/README.md)。
+          
+          ## 相比上游的新增
+          
+          - **50 个 MCP 工具**：节点/策略组/订阅/规则/连接/流量管理、运行模式切换、系统代理与 TUN 开关、端口设置、场景保存与一键切换；附独立命令行 clash-verge-cli
+          - **客户端内确认破坏性操作**：支持 MCP elicitation 的客户端（如新版 ChatGPT）直接弹确认框；不支持的由应用内原生确认窗口（置顶、超时/关窗即拒绝、排队逐个确认）接管；可强制只接受人工确认
+          - **只读模式与工具分组开关**：可按 query/write/destructive/network 整组禁用工具
+          - **MCP Resources 与中文 Prompts 模板**、订阅用量/到期自动换算告警、域名诊断与智能选点、一键撤销最近一次改动
+          - **可选 OAuth 2.1 授权服务器**、Bearer 令牌、Host/Origin 校验、完整 JSONL 审计日志
+          - 应用内「设置 → MCP 服务器」管理页：启停、端口、令牌、确认策略、审计查看
+
+          ---
+
+          ## 上游 v${{ env.VERSION }} 更新日志
+
           $UPDATE_LOGS
 
           ## 下载地址
@@ -713,7 +732,26 @@ jobs:
             echo "Using found update logs"
           fi
 
+          UPDATE_LOGS=$(printf '%s\n' "$UPDATE_LOGS" | sed '1{/^## v/d;}')
+
           cat > release.txt << EOF
+          ## 这个 Fork 是什么
+          
+          本仓库是 [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev) 的分支，完整保留上游全部功能，并内置了一个 **MCP（Model Context Protocol）服务器**：启动应用后，Cursor、Claude、ChatGPT 等 AI 客户端可以通过 MCP 协议，用自然语言直接管理你的 Clash——切换节点、测试延迟、管理订阅、调整系统代理。详细说明见 [README](https://github.com/TTNAN/clash-verge-rev/blob/dev/README.md)。
+          
+          ## 相比上游的新增
+          
+          - **50 个 MCP 工具**：节点/策略组/订阅/规则/连接/流量管理、运行模式切换、系统代理与 TUN 开关、端口设置、场景保存与一键切换；附独立命令行 clash-verge-cli
+          - **客户端内确认破坏性操作**：支持 MCP elicitation 的客户端（如新版 ChatGPT）直接弹确认框；不支持的由应用内原生确认窗口（置顶、超时/关窗即拒绝、排队逐个确认）接管；可强制只接受人工确认
+          - **只读模式与工具分组开关**：可按 query/write/destructive/network 整组禁用工具
+          - **MCP Resources 与中文 Prompts 模板**、订阅用量/到期自动换算告警、域名诊断与智能选点、一键撤销最近一次改动
+          - **可选 OAuth 2.1 授权服务器**、Bearer 令牌、Host/Origin 校验、完整 JSONL 审计日志
+          - 应用内「设置 → MCP 服务器」管理页：启停、端口、令牌、确认策略、审计查看
+
+          ---
+
+          ## 上游 v${{ env.VERSION }} 更新日志
+
           $UPDATE_LOGS
 
           ## 下载地址
