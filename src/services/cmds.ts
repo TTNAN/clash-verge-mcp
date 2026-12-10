@@ -48,16 +48,30 @@ export async function setMcpOptions(
   oauthEnabled: boolean,
   requireConfirmation: boolean,
   readOnly: boolean,
+  requireHumanConfirmation: boolean,
+  disabledToolGroups: string[],
+  allowedHosts: string[],
 ) {
-  return commands.setMcpOptions(oauthEnabled, requireConfirmation, readOnly)
+  return commands.setMcpOptions(
+    oauthEnabled,
+    requireConfirmation,
+    readOnly,
+    requireHumanConfirmation,
+    disabledToolGroups,
+    allowedHosts,
+  )
 }
 
 export async function regenerateMcpToken() {
   return commands.regenerateMcpToken()
 }
 
-export async function getMcpAuditTail(lines: number | null) {
-  return commands.getMcpAuditTail(lines)
+export async function getMcpAuditTail(
+  lines: number | null,
+  tool: string | null,
+  outcome: string | null,
+) {
+  return commands.getMcpAuditTail(lines, tool, outcome)
 }
 
 export async function getProfiles(): Promise<IProfilesConfig> {

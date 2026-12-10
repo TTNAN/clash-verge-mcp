@@ -189,24 +189,36 @@ export const commands = {
   /**  Apply enable/port changes; restarts (or stops) the server in place. */
   setMcpConfig: (enabled: boolean, port: number) =>
     __TAURI_INVOKE<McpStateView_Serialize>('set_mcp_config', { enabled, port }),
-  /**  Apply the oauth/confirmation/read-only switches; restarts the server when running. */
+  /**  Apply the oauth/confirmation/read-only switches plus tool-group, human-confirmation and tunnel settings; restarts the server when running. */
   setMcpOptions: (
     oauthEnabled: boolean,
     requireConfirmation: boolean,
     readOnly: boolean,
+    requireHumanConfirmation: boolean,
+    disabledToolGroups: string[],
+    allowedHosts: string[],
   ) =>
     __TAURI_INVOKE<McpStateView_Serialize>('set_mcp_options', {
       oauthEnabled,
       requireConfirmation,
       readOnly,
+      requireHumanConfirmation,
+      disabledToolGroups,
+      allowedHosts,
     }),
   /**  Generate a fresh bearer token and restart the server if running. */
   regenerateMcpToken: () =>
     __TAURI_INVOKE<McpStateView_Serialize>('regenerate_mcp_token'),
-  /**  Newest `lines` audit entries (default 20), oldest first. */
-  getMcpAuditTail: (lines: number | null) =>
+  /**  Newest `lines` audit entries (default 20), oldest first; with `tool` or `outcome` filters, rotated backups are searched too. */
+  getMcpAuditTail: (
+    lines: number | null,
+    tool: string | null,
+    outcome: string | null,
+  ) =>
     __TAURI_INVOKE<McpAuditEntryView_Serialize[]>('get_mcp_audit_tail', {
       lines,
+      tool,
+      outcome,
     }),
 }
 
@@ -670,6 +682,12 @@ export type McpStateView_Deserialize = {
   oauth_enabled: boolean
   require_confirmation: boolean
   read_only: boolean
+  /**  Refuse destructive actions when the client cannot confirm in-band. */
+  require_human_confirmation: boolean
+  /**  Tool groups disabled in mcp.json ("query" | "write" | "destructive" | "network"). */
+  disabled_tool_groups: string[]
+  /**  Reverse-tunnel domains the server accepts in the Host header. */
+  allowed_hosts: string[]
 }
 
 /**  MCP status snapshot for the settings page. */
@@ -686,6 +704,12 @@ export type McpStateView_Serialize = {
   oauth_enabled: boolean
   require_confirmation: boolean
   read_only: boolean
+  /**  Refuse destructive actions when the client cannot confirm in-band. */
+  require_human_confirmation: boolean
+  /**  Tool groups disabled in mcp.json ("query" | "write" | "destructive" | "network"). */
+  disabled_tool_groups: string[]
+  /**  Reverse-tunnel domains the server accepts in the Host header. */
+  allowed_hosts: string[]
 }
 
 export type NetworkInterfaceView =

@@ -1430,6 +1430,7 @@ export interface TranslationResources {
             hide: string
             refresh: string
             regenerate: string
+            save: string
             show: string
             viewTools: string
           }
@@ -1451,16 +1452,26 @@ export interface TranslationResources {
             urlCopied: string
           }
           fields: {
+            allowedHosts: string
+            allowedHostsHint: string
             audit: string
             auditEmpty: string
             clientConfig: string
             clientConfigHint: string
+            disabledGroups: string
+            disabledGroupsHint: string
             port: string
             portHint: string
             status: string
             token: string
             tools: string
             toolsCount: string
+          }
+          groups: {
+            destructive: string
+            network: string
+            query: string
+            write: string
           }
           statuses: {
             listening: string
@@ -1471,6 +1482,8 @@ export interface TranslationResources {
             confirmation: string
             confirmationHint: string
             enable: string
+            humanConfirm: string
+            humanConfirmHint: string
             oauth: string
             oauthHint: string
             readOnly: string

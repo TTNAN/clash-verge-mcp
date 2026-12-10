@@ -162,7 +162,9 @@
         "confirmation": "写操作需确认",
         "confirmationHint": "破坏性和写入类工具会返回一次性令牌，需确认后才执行",
         "readOnly": "只读模式",
-        "readOnlyHint": "仅允许查询工具，所有写入一律拒绝。用于不可信客户端"
+        "readOnlyHint": "仅允许查询工具，所有写入一律拒绝。用于不可信客户端",
+        "humanConfirm": "强制客户端内确认",
+        "humanConfirmHint": "不支持 elicitation 的客户端一律拒绝破坏性操作，不发放回退确认令牌"
       },
       "fields": {
         "port": "监听端口",
@@ -174,7 +176,11 @@
         "audit": "最近调用记录",
         "auditEmpty": "暂无调用记录",
         "clientConfig": "客户端配置",
-        "clientConfigHint": "一键复制 MCP 客户端配置（含当前地址与令牌）；ChatGPT 连接器请复制连接地址并开启 OAuth"
+        "clientConfigHint": "一键复制 MCP 客户端配置（含当前地址与令牌）；ChatGPT 连接器请复制连接地址并开启 OAuth",
+        "disabledGroups": "禁用工具组",
+        "disabledGroupsHint": "整组拒绝对应类别的工具，同时从工具清单中隐藏",
+        "allowedHosts": "隧道域名白名单",
+        "allowedHostsHint": "经反向隧道访问时填写隧道域名（逗号分隔），否则 DNS 重绑定防护会拒绝请求"
       },
       "statuses": {
         "listening": "监听中：{{addr}}",
@@ -188,7 +194,8 @@
         "refresh": "刷新",
         "copyConfig": "复制 JSON 配置",
         "copyUrl": "复制连接地址",
-        "viewTools": "查看工具清单"
+        "viewTools": "查看工具清单",
+        "save": "保存"
       },
       "feedback": {
         "updated": "MCP 设置已更新",
@@ -214,6 +221,12 @@
       "auditFilter": {
         "toolPlaceholder": "按工具名过滤",
         "outcomeAll": "全部结果"
+      },
+      "groups": {
+        "query": "查询",
+        "write": "写入",
+        "destructive": "破坏性",
+        "network": "联网"
       }
     }
   },

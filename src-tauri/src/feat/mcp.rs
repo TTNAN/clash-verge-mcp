@@ -440,6 +440,12 @@ pub struct McpStateView {
     pub oauth_enabled: bool,
     pub require_confirmation: bool,
     pub read_only: bool,
+    /// Refuse destructive actions when the client cannot confirm in-band.
+    pub require_human_confirmation: bool,
+    /// Tool groups disabled in mcp.json ("query" | "write" | "destructive" | "network").
+    pub disabled_tool_groups: Vec<String>,
+    /// Reverse-tunnel domains the server accepts in the Host header.
+    pub allowed_hosts: Vec<String>,
 }
 
 /// One parsed line of the JSONL audit log.
@@ -471,6 +477,9 @@ async fn state_with(config: McpConfig) -> McpStateView {
         oauth_enabled: config.oauth_enabled,
         require_confirmation: config.require_confirmation,
         read_only: config.read_only,
+        require_human_confirmation: config.require_human_confirmation,
+        disabled_tool_groups: config.disabled_tool_groups.clone(),
+        allowed_hosts: config.allowed_hosts.clone(),
     }
 }
 
@@ -550,12 +559,18 @@ pub async fn apply_mcp_options(
     oauth_enabled: bool,
     require_confirmation: bool,
     read_only: bool,
+    require_human_confirmation: bool,
+    disabled_tool_groups: Vec<String>,
+    allowed_hosts: Vec<String>,
 ) -> Result<McpStateView> {
     let old_config = load_or_create_config()?;
     let mut config = old_config.clone();
     config.oauth_enabled = oauth_enabled;
     config.require_confirmation = require_confirmation;
     config.read_only = read_only;
+    config.require_human_confirmation = require_human_confirmation;
+    config.disabled_tool_groups = disabled_tool_groups;
+    config.allowed_hosts = allowed_hosts;
     save_config(&config)?;
 
     let token = config.token.clone();
@@ -621,12 +636,12 @@ pub async fn regenerate_mcp_token() -> Result<McpStateView> {
     mcp_state().await
 }
 
-/// Newest `lines` audit entries, oldest first.
-pub fn mcp_audit_tail(lines: usize) -> Vec<McpAuditEntryView> {
+/// Newest `lines` audit entries, oldest first. With a `tool` (substring,
+/// case-insensitive) or `outcome` (exact) filter, rotated backups
+/// (`mcp-audit.1.jsonl` and up, three kept) are searched too, so older
+/// matches stay visible after rotation.
+pub fn mcp_audit_tail(lines: usize, tool: Option<String>, outcome: Option<String>) -> Vec<McpAuditEntryView> {
     let Some(path) = dirs::app_home_dir().ok().map(|d| d.join("mcp-audit.jsonl")) else {
-        return Vec::new();
-    };
-    let Ok(raw) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
     #[derive(serde::Deserialize)]
@@ -637,21 +652,56 @@ pub fn mcp_audit_tail(lines: usize) -> Vec<McpAuditEntryView> {
         outcome: String,
         detail: Option<String>,
     }
+    let to_entry = |line: AuditLine| McpAuditEntryView {
+        ts_unix: line.ts_unix as f64,
+        tool: line.tool,
+        args: line.args,
+        outcome: line.outcome,
+        detail: line.detail,
+    };
+    let tool_filter = tool.map(|t| t.to_lowercase());
+    let matches = |e: &McpAuditEntryView| {
+        tool_filter
+            .as_ref()
+            .is_none_or(|f| e.tool.to_lowercase().contains(f.as_str()))
+            && outcome.as_ref().is_none_or(|o| e.outcome == *o)
+    };
+    let filtered = tool_filter.is_some() || outcome.is_some();
 
-    let mut entries: Vec<McpAuditEntryView> = raw
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(lines)
-        .filter_map(|l| serde_json::from_str::<AuditLine>(l).ok())
-        .map(|line| McpAuditEntryView {
-            ts_unix: line.ts_unix as f64,
-            tool: line.tool,
-            args: line.args,
-            outcome: line.outcome,
-            detail: line.detail,
-        })
-        .collect();
+    // Newest file first: the live log, then rotated backups (only when
+    // filters are active; the unfiltered tail never needs history).
+    let mut files = vec![path.clone()];
+    if filtered {
+        for index in 1..=3 {
+            let backup = path.with_extension(format!("{index}.jsonl"));
+            if backup.exists() {
+                files.push(backup);
+            }
+        }
+    }
+    let mut entries: Vec<McpAuditEntryView> = Vec::new();
+    for file in files {
+        let Ok(raw) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in raw.lines().rev() {
+            if entries.len() >= lines {
+                break;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<AuditLine>(line) {
+                let entry = to_entry(parsed);
+                if matches(&entry) {
+                    entries.push(entry);
+                }
+            }
+        }
+        if entries.len() >= lines {
+            break;
+        }
+    }
     entries.reverse();
     entries
 }
