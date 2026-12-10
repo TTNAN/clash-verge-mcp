@@ -50,48 +50,6 @@ Join [@clash_verge_rev](https://t.me/clash_verge_re) for update announcements.
 
 ---
 
-## Promotion
-
-### ✈️ [Doggygo VPN — A Technical-Grade Proxy Service](https://cvr.dginv.click/#/register?code=oaxsAGo6)
-
-🚀 A high-performance, overseas, technical-grade proxy service offering free trials and discounted plans, fully unlocking streaming platforms and AI services. The world’s first provider to adopt the **QUIC protocol**.
-
-🎁 Register via the **Clash Verge exclusive invitation link** to receive **3 days of free trial**, with **1GB traffic per day**: 👉 [Register here](https://cvr.dginv.click/#/register?code=oaxsAGo6)
-
-#### **Core Advantages:**
-
-- 📱 Self-developed iOS client (the industry’s “only one”), with technology proven in production and **significant ongoing R&D investment**
-- 🧑‍💻 **12-hour live customer support** (also assists with Clash Verge usage issues)
-- 💰 Discounted plans at **only CNY 21 per month, 160GB traffic, 20% off with annual billing**
-- 🌍 Overseas team, no risk of shutdown or exit scams, with up to **50% referral commission**
-- ⚙️ **Cluster-based load balancing** architecture with **real-time load monitoring and elastic scaling**, high-speed dedicated lines (compatible with legacy clients), ultra-low latency, unaffected by peak hours, **4K streaming loads instantly**
-- ⚡ The world’s first **QUIC-protocol-based proxy service**, now featuring faster **QUIC-family protocols** (best paired with the Clash Verge client)
-- 🎬 Unlocks **streaming platforms and mainstream AI services**
-
-🌐 Official Website: 👉 [https://狗狗加速.com](https://cvr.dginv.click/#/register?code=oaxsAGo6)
-
-### 🤖 [GPTKefu — AI-Powered Customer Service Platform Deeply Integrated with Crisp](https://gptkefu.com)
-
-- 🧠 Deep understanding of full conversation context + image recognition, automatically providing professional and precise replies — no more robotic responses.
-- ♾️ **Unlimited replies**, no quota anxiety — unlike other AI customer service products that charge per message.
-- 💬 Pre-sales inquiries, after-sales support, complex Q&A — covers all scenarios effortlessly, with real user cases to prove it.
-- ⚡ 3-minute setup, zero learning curve — instantly boost customer service efficiency and satisfaction.
-- 🎁 Free 14-day trial of the Premium plan — try before you pay: 👉 [Start Free Trial](https://gptkefu.com)
-- 📢 AI Customer Service TG Channel: [@crisp_ai](https://t.me/crisp_ai)
-
-### ⚡️ [Anyuse — One-Stop Global Search, Social Media Tracking, and Multimodal APIs for AI Agents](https://anyuse.app/?utm_source=clash-verge-rev)
-
-> When it comes to using overseas AI, network access is only the first step — the bigger hassle is that every overseas tool requires its own sign-up, risk-control checks, a foreign-currency card, and a monthly subscription. With one Anyuse account, plug all of these external capabilities into your Agent in one go.
-
-- 📡 **Chinese and international social media tracking and content reading**: no accounts to maintain and no anti-scraping hassle — directly track account activity, posts, comments, and trending topics on **X (Twitter), YouTube, TikTok, Instagram** as well as **Xiaohongshu, Douyin, and WeChat Official Accounts**.
-- 🌐 **Real-time web search and page scraping**: brings together search and web-parsing capabilities from **Google, Exa, Tavily, Firecrawl, Jina**, and more (the capability catalog keeps growing), so your AI can always get first-hand public information.
-- 🎨 **Unified access to mainstream image, video, and multimodal generation**: one entry point for multimodal models such as **GPT Image, Flux, Seedream, Kling, Seedance**, plus speech synthesis/transcription, document conversion, and OCR — no need to buy memberships everywhere.
-- 🔌 **Native MCP / CLI / HTTP API support**: a single config line connects mainstream clients such as **Claude Code, Codex, Cursor, Claude.ai, Cherry Studio, OpenClaw**; @anyuse/cli and a standard API are also available for scripts.
-- 💳 **Top up with Alipay / WeChat Pay, pay per call with no monthly fees piling up**: no more foreign-currency card barrier or stack of idle subscriptions — one balance pool, charged only for what you use; every call is quoted up front, with per-call budgets and API Key spending caps, so an Agent can't burn through your balance.
-- 🎁 **New users get $1 in free trial credit after signing up and verifying their email** — get it working first, top up later: 👉 [Try Anyuse now](https://anyuse.app/?utm_source=clash-verge-rev)
-
----
-
 ## Features
 
 - Built on high-performance Rust with the Tauri 2 framework
@@ -105,10 +63,6 @@ Join [@clash_verge_rev](https://t.me/clash_verge_re) for update announcements.
 ### FAQ
 
 See the [FAQ page](https://clash-verge-rev.github.io/faq/windows.html) for platform-specific guidance.
-
-### Donation
-
-[Support Clash Verge Rev development](https://github.com/sponsors/clash-verge-rev)
 
 ## Development
 
