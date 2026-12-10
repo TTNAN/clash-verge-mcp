@@ -809,10 +809,10 @@ type PendingConfirmMap = std::collections::HashMap<String, (McpConfirmRequestVie
 
 /// Answers awaited by in-flight confirm() calls, keyed by request id. Every
 /// id is answerable exactly once: answering removes the entry.
-static CONFIRM_PENDING: OnceLock<Arc<std::sync::Mutex<PendingConfirmMap>>> = OnceLock::new();
+static CONFIRM_PENDING: OnceLock<Arc<parking_lot::Mutex<PendingConfirmMap>>> = OnceLock::new();
 
-fn confirm_pending() -> &'static Arc<std::sync::Mutex<PendingConfirmMap>> {
-    CONFIRM_PENDING.get_or_init(|| Arc::new(std::sync::Mutex::new(PendingConfirmMap::new())))
+fn confirm_pending() -> &'static Arc<parking_lot::Mutex<PendingConfirmMap>> {
+    CONFIRM_PENDING.get_or_init(|| Arc::new(parking_lot::Mutex::new(PendingConfirmMap::new())))
 }
 
 const CONFIRM_WINDOW_LABEL: &str = "mcp-confirm";
@@ -829,12 +829,9 @@ impl clash_verge_mcp::HumanConfirmer for NativeConfirmer {
         use clash_verge_mcp::ConfirmOutcome;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let view = McpConfirmRequestView::from(&request);
-        confirm_pending()
-            .lock()
-            .unwrap()
-            .insert(request.id.clone(), (view.clone(), tx));
+        confirm_pending().lock().insert(request.id.clone(), (view.clone(), tx));
         if let Err(e) = show_confirm_window(&view) {
-            confirm_pending().lock().unwrap().remove(&request.id);
+            confirm_pending().lock().remove(&request.id);
             logging!(error, Type::Setup, "show MCP confirmation window: {e:#}");
             return ConfirmOutcome::Cancelled;
         }
@@ -848,7 +845,7 @@ impl clash_verge_mcp::HumanConfirmer for NativeConfirmer {
 
     fn cancel(&self, id: &str) {
         use tauri::Emitter as _;
-        if confirm_pending().lock().unwrap().remove(id).is_some() {
+        if confirm_pending().lock().remove(id).is_some() {
             let app = Handle::app_handle();
             let _ = app.emit_to(CONFIRM_WINDOW_LABEL, "mcp:confirm-cancel", id);
             hide_confirm_window_when_idle();
@@ -897,12 +894,7 @@ fn show_confirm_window(view: &McpConfirmRequestView) -> Result<()> {
 
 /// Deny every pending prompt and hide the window (window close path).
 fn deny_all_pending() {
-    let senders: Vec<_> = confirm_pending()
-        .lock()
-        .unwrap()
-        .drain()
-        .map(|(_, (_, tx))| tx)
-        .collect();
+    let senders: Vec<_> = confirm_pending().lock().drain().map(|(_, (_, tx))| tx).collect();
     for tx in senders {
         let _ = tx.send(false);
     }
@@ -912,13 +904,13 @@ fn deny_all_pending() {
 /// Drop every pending answer channel (outcome: cancelled) and hide the
 /// window; used when the MCP server stops or restarts.
 pub fn cancel_all_pending() {
-    confirm_pending().lock().unwrap().clear();
+    confirm_pending().lock().clear();
     hide_confirm_window_when_idle();
 }
 
 fn hide_confirm_window_when_idle() {
     use tauri::Manager as _;
-    if !confirm_pending().lock().unwrap().is_empty() {
+    if !confirm_pending().lock().is_empty() {
         return;
     }
     if let Some(window) = Handle::app_handle().get_webview_window(CONFIRM_WINDOW_LABEL) {
@@ -932,7 +924,6 @@ fn hide_confirm_window_when_idle() {
 pub fn pending_confirm_requests() -> Vec<McpConfirmRequestView> {
     confirm_pending()
         .lock()
-        .unwrap()
         .values()
         .map(|(view, _)| view.clone())
         .collect()
@@ -943,7 +934,7 @@ pub fn pending_confirm_requests() -> Vec<McpConfirmRequestView> {
 /// entry is removed before the answer is delivered. Returns false for
 /// unknown or already-answered ids.
 pub fn answer_pending(id: &str, approved: bool) -> bool {
-    let Some((_, tx)) = confirm_pending().lock().unwrap().remove(id) else {
+    let Some((_, tx)) = confirm_pending().lock().remove(id) else {
         return false;
     };
     let _ = tx.send(approved);
