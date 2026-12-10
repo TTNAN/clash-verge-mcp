@@ -69,7 +69,11 @@ pub(crate) async fn host_guard(State(state): State<HostGuardState>, req: Request
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if !host.is_empty() && !host_allowed(host, &state.allowed_hosts) {
-        return (StatusCode::FORBIDDEN, "host not allowed (DNS rebinding protection)").into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            "host not allowed (DNS rebinding protection): if you reach this server through a reverse tunnel, add its domain to allowed_hosts in mcp.json",
+        )
+            .into_response();
     }
     next.run(req).await
 }

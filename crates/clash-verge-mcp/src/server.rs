@@ -296,6 +296,9 @@ pub(crate) struct UndoEntry {
     description: String,
     action: UndoAction,
     expected: String,
+    /// When the change was recorded (epoch seconds); slots expire after an
+    /// hour so the map stays bounded across long server uptimes.
+    at: u64,
 }
 
 /// The inverse operations undo_last_change knows how to replay.
@@ -398,13 +401,19 @@ impl SharedState {
     /// Lock poisoning must never break a tool call.
     fn register_undo(&self, action: UndoAction, expected: String) {
         let description = action.describe();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         if let Ok(mut slots) = self.undo.lock() {
+            // Keep the map bounded: drop slots idle for over an hour.
+            slots.retain(|_, e| now.saturating_sub(e.at) < 3600);
             slots.insert(
                 Self::undo_key(),
                 UndoEntry {
                     description,
                     action,
                     expected,
+                    at: now,
                 },
             );
         }
@@ -1019,6 +1028,24 @@ fn rule_matches_domain(rule_type: &str, payload: &str, domain: &str) -> Option<b
     }
 }
 
+/// True when a lowercased node name matches one alias. ASCII-letter
+/// aliases need a non-letter boundary on both sides, so "us" does not
+/// match "Russia" or "Australia"; CJK and emoji aliases match as plain
+/// substrings.
+fn alias_matches(name: &str, alias: &str) -> bool {
+    if !alias.chars().all(|c| c.is_ascii_alphabetic() || c == ' ') {
+        return name.contains(alias);
+    }
+    name.match_indices(alias).any(|(i, _)| {
+        let before_ok = name[..i].chars().next_back().is_none_or(|c| !c.is_ascii_alphabetic());
+        let after_ok = name[i + alias.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphabetic());
+        before_ok && after_ok
+    })
+}
+
 /// Expand a region filter keyword into its common aliases (ISO code,
 /// English name, CJK name, flag emoji) so "JP" also matches "日本" nodes.
 /// The keyword itself is always part of the returned set.
@@ -1228,6 +1255,16 @@ async fn execute_action(state: &SharedState, action: &PendingAction) -> Result<s
             let verge = verge_api(state)?;
             let outcome = verge.add_custom_rule(rule, position).await?;
             Ok(json!({ "executed": action.describe(), "outcome": outcome }))
+        }
+        PendingAction::DeleteScene(name) => {
+            let store = state
+                .scenes
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("scene tools are not available in this build"))?;
+            let mut scenes = store.load()?;
+            let removed = scenes.remove(name.as_str()).is_some();
+            store.save(&scenes)?;
+            Ok(json!({ "executed": action.describe(), "deleted": removed }))
         }
         PendingAction::DeleteCustomRule(rule) => {
             let verge = verge_api(state)?;
@@ -2152,7 +2189,7 @@ impl ClashVergeMcp {
         description = "Re-fetch a subscription profile from its URL by uid (updates the stored copy; re-renders if active). Network operation; returns a single-use confirmation token; call confirm_action with it to execute.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = true
         )
@@ -2304,35 +2341,22 @@ impl ClashVergeMcp {
     )]
     async fn delete_scene(&self, Parameters(req): Parameters<SceneNameRequest>) -> Result<CallToolResult, McpError> {
         let args = json!({ "name": req.name }).to_string();
-        if let Some(rejection) = self.read_only_rejection("delete_scene", &args) {
-            return rejection;
-        }
-        let Some(store) = &self.state.scenes else {
+        if self.state.scenes.is_none() {
             return err("scene tools are not available in this build");
-        };
-        let result = || -> Result<serde_json::Value> {
-            let mut scenes = store.load()?;
-            let removed = scenes.remove(req.name.trim()).is_some();
-            store.save(&scenes)?;
-            Ok(json!({ "deleted": removed }))
-        }();
-        match result {
-            Ok(v) => {
-                self.state.audit("delete_scene", &args, "ok", None);
-                ok(v)
-            }
-            Err(e) => {
-                self.state.audit("delete_scene", &args, "error", Some(&e.to_string()));
-                Err(internal("delete scene", e))
-            }
         }
+        self.gated(
+            "delete_scene",
+            &args,
+            PendingAction::DeleteScene(req.name.trim().to_string()),
+        )
+        .await
     }
 
     #[tool(
         description = "Apply a saved scene atomically: validates every stored group/node first, then sets its mode and re-selects its nodes; rolls back on any failure. Returns a single-use confirmation token; call confirm_action with it to execute.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = false
         )
@@ -2366,7 +2390,7 @@ impl ClashVergeMcp {
         description = "Switch the active Clash Verge profile by uid (re-renders config and reloads the core). Returns a single-use confirmation token; call confirm_action with it to execute.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = false
         )
@@ -2439,7 +2463,7 @@ impl ClashVergeMcp {
         description = "Enable or disable the OS system proxy (same as the GUI toggle; persisted in app settings). Returns a single-use confirmation token; call confirm_action with it to execute.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = false
         )
@@ -2457,7 +2481,7 @@ impl ClashVergeMcp {
         description = "Enable or disable TUN mode (same as the GUI toggle; needs the background service / admin rights). Returns a single-use confirmation token; call confirm_action with it to execute.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = false
         )
@@ -2475,7 +2499,7 @@ impl ClashVergeMcp {
         description = "Change the mixed (HTTP+SOCKS) proxy port; persisted in app settings and applied to the core. Returns a single-use confirmation token; call confirm_action with it to execute.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = false
         )
@@ -2501,7 +2525,7 @@ impl ClashVergeMcp {
         description = "Import a subscription profile from a URL (same as the GUI import: downloads, validates and registers it). Returns a single-use confirmation token; call confirm_action with it to execute.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
             open_world_hint = true
         )
@@ -2543,7 +2567,7 @@ impl ClashVergeMcp {
         description = "Create a local profile from inline YAML content (same as the GUI 'new local profile'). Returns a single-use confirmation token; call confirm_action with it to execute.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
             open_world_hint = false
         )
@@ -2628,7 +2652,7 @@ impl ClashVergeMcp {
         description = "Add a custom rule via the global Merge profile (validated, applied to the running core, rolled back on failure). Returns a single-use confirmation token; call confirm_action with it to execute.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
             open_world_hint = false
         )
@@ -2918,7 +2942,7 @@ impl ClashVergeMcp {
             let variants = expand_region_aliases(keyword);
             candidates.retain(|(node, _)| {
                 let name = node.to_ascii_lowercase();
-                variants.iter().any(|v| name.contains(v.as_str()))
+                variants.iter().any(|v| alias_matches(&name, v))
             });
         }
         candidates.sort_by_key(|(_, ms)| *ms);
@@ -3516,6 +3540,29 @@ impl ServerHandler for ClashVergeMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_matching_needs_boundaries_for_ascii_codes() {
+        // Word-boundary matches: codes hit when they stand alone.
+        assert!(alias_matches("us west 01", "us"));
+        assert!(alias_matches("🇺🇸 us-01", "us"));
+        assert!(alias_matches("jp 东京 03", "jp"));
+        assert!(alias_matches("australia 01", "australia"));
+        // No false positives inside other words.
+        assert!(!alias_matches("russia 01", "us"));
+        assert!(!alias_matches("australia 01", "us"));
+        assert!(!alias_matches("singapore 01", "in"));
+        assert!(!alias_matches("indonesia 01", "in"));
+        assert!(!alias_matches("sweden 01", "de"));
+        assert!(!alias_matches("jamaica 01", "ca"));
+        assert!(!alias_matches("austria 01", "tr"));
+        // Digits and punctuation are boundaries: JP-01 / jp01 still hit.
+        assert!(alias_matches("jp-01", "jp"));
+        assert!(alias_matches("jp01", "jp"));
+        // CJK and emoji aliases stay plain substring matches.
+        assert!(alias_matches("日本东京 01", "日本"));
+        assert!(alias_matches("🇯🇵 premium", "🇯🇵"));
+    }
 
     #[test]
     fn validate_rule_rejects_bad_forms() {
