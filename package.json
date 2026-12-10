@@ -67,7 +67,7 @@
     "qrcode.react": "^4.2.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "react-error-boundary": "6.1.6",
+    "react-error-boundary": "6.1.7",
     "react-hook-form": "^7.88.0",
     "react-i18next": "18.0.3",
     "react-markdown": "10.1.0",
@@ -76,7 +76,7 @@
     "rehype-sanitize": "^6.0.0",
     "swr": "^2.5.1",
     "tauri-plugin-mihomo-api": "github:clash-verge-rev/tauri-plugin-mihomo#main",
-    "tldts": "7.6.5",
+    "tldts": "7.6.6",
     "types-pac": "^1.0.3",
     "validator": "^13.15.35"
   },
@@ -110,7 +110,7 @@
     "https-proxy-agent": "^9.1.0",
     "husky": "^9.1.7",
     "jiti": "^2.7.0",
-    "knip": "6.52.0",
+    "knip": "6.53.0",
     "lint-staged": "^17.5.1",
     "sass": "^1.104.1",
     "tar": "^8.0.0",
@@ -132,5 +132,5 @@
     ]
   },
   "type": "module",
-  "packageManager": "pnpm@12.26.0"
+  "packageManager": "pnpm@12.28.0"
 }
