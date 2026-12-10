@@ -9,6 +9,7 @@ import {
   Alert,
   Box,
   Button,
+  FormControlLabel,
   IconButton,
   MenuItem,
   Select,
@@ -71,14 +72,12 @@ const TOOL_GROUPS: { key: string; tools: string[] }[] = [
       'switch_mode',
       'set_log_level',
       'save_scene',
-      'delete_scene',
       'update_proxy_provider',
       'healthcheck_proxy_provider',
       'update_rule_provider',
       'update_geo',
       'smart_select',
       'undo_last_change',
-      'confirm_action',
       'cancel_action',
     ],
   },
@@ -99,12 +98,43 @@ const TOOL_GROUPS: { key: string; tools: string[] }[] = [
       'import_profile',
       'create_profile',
       'delete_profile',
+      'delete_scene',
       'add_custom_rule',
       'delete_custom_rule',
       'revoke_oauth_client',
+      'confirm_action',
     ],
   },
 ]
+
+// Public URL clients should use. `0.0.0.0` / `::` bind addresses are not
+// routable, and bare IPv6 hosts need brackets inside a URL.
+const connectUrl = (s: McpStateView): string => {
+  if (s.bind_addr) {
+    const addr = s.bind_addr
+    const port = addr.slice(addr.lastIndexOf(':') + 1)
+    if (addr.startsWith('0.0.0.0:') || addr.startsWith('[::]:')) {
+      return `http://127.0.0.1:${port}/mcp`
+    }
+    return `http://${addr}/mcp`
+  }
+  const host =
+    s.host === '0.0.0.0' || s.host === '::' || s.host === '[::]'
+      ? '127.0.0.1'
+      : s.host
+  const bracketed =
+    host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+  return `http://${bracketed}:${s.port}/mcp`
+}
+
+const DISABLED_GROUP_IDS = ['query', 'write', 'destructive', 'network'] as const
+
+const GROUP_LABEL_KEYS = {
+  query: 'settings.sections.mcp.groups.query',
+  write: 'settings.sections.mcp.groups.write',
+  destructive: 'settings.sections.mcp.groups.destructive',
+  network: 'settings.sections.mcp.groups.network',
+} as const
 
 interface Props {
   onError: (err: Error) => void
@@ -121,6 +151,7 @@ const SettingMcp = ({ onError }: Props) => {
   const [tokenVisible, setTokenVisible] = useState(false)
   const [confirmRegenerate, setConfirmRegenerate] = useState(false)
   const [portText, setPortText] = useState('')
+  const [hostsText, setHostsText] = useState('')
   const [toolsOpen, setToolsOpen] = useState(false)
   const [auditFilter, setAuditFilter] = useState('')
   const [auditOutcome, setAuditOutcome] = useState('all')
@@ -129,10 +160,15 @@ const SettingMcp = ({ onError }: Props) => {
     try {
       const [nextState, entries] = await Promise.all([
         getMcpState(),
-        getMcpAuditTail(50),
+        getMcpAuditTail(
+          50,
+          auditFilter.trim() || null,
+          auditOutcome === 'all' ? null : auditOutcome,
+        ),
       ])
       setState(nextState)
       setPortText(String(nextState.port))
+      setHostsText(nextState.allowed_hosts.join(', '))
       setAudit(
         entries.map((entry, position) => ({
           ...entry,
@@ -147,6 +183,31 @@ const SettingMcp = ({ onError }: Props) => {
   useEffect(() => {
     refresh()
   }, [refresh])
+
+  // The backend filters now (searching rotated backups too), so refetch when
+  // the audit filters change instead of filtering the last 50 client-side.
+  useEffect(() => {
+    let cancelled = false
+    getMcpAuditTail(
+      50,
+      auditFilter.trim() || null,
+      auditOutcome === 'all' ? null : auditOutcome,
+    )
+      .then((entries) => {
+        if (!cancelled) {
+          setAudit(
+            entries.map((entry, position) => ({
+              ...entry,
+              entryKey: `${position}-${entry.ts_unix}`,
+            })),
+          )
+        }
+      })
+      .catch((err) => onError(err))
+    return () => {
+      cancelled = true
+    }
+  }, [auditFilter, auditOutcome, onError])
 
   const applyConfig = useLockFn(async (enabled: boolean, port: number) => {
     const next = await setMcpConfig(enabled, port)
@@ -176,7 +237,12 @@ const SettingMcp = ({ onError }: Props) => {
       patch: Partial<
         Pick<
           McpStateView,
-          'oauth_enabled' | 'require_confirmation' | 'read_only'
+          | 'oauth_enabled'
+          | 'require_confirmation'
+          | 'read_only'
+          | 'require_human_confirmation'
+          | 'disabled_tool_groups'
+          | 'allowed_hosts'
         >
       >,
     ) => {
@@ -186,6 +252,9 @@ const SettingMcp = ({ onError }: Props) => {
         merged.oauth_enabled,
         merged.require_confirmation,
         merged.read_only,
+        merged.require_human_confirmation,
+        merged.disabled_tool_groups,
+        merged.allowed_hosts,
       )
       setState(next)
       showNotice.success('settings.sections.mcp.feedback.updated', 1000)
@@ -200,12 +269,11 @@ const SettingMcp = ({ onError }: Props) => {
 
   const onCopyClientConfig = useLockFn(async () => {
     if (!state) return
-    const addr = state.bind_addr ?? `${state.host}:${state.port}`
     const config = JSON.stringify(
       {
         mcpServers: {
           'clash-verge': {
-            url: `http://${addr}/mcp`,
+            url: connectUrl(state),
             headers: { Authorization: `Bearer ${state.token}` },
           },
         },
@@ -219,8 +287,7 @@ const SettingMcp = ({ onError }: Props) => {
 
   const onCopyServerUrl = useLockFn(async () => {
     if (!state) return
-    const addr = state.bind_addr ?? `${state.host}:${state.port}`
-    await navigator.clipboard.writeText(`http://${addr}/mcp`)
+    await navigator.clipboard.writeText(connectUrl(state))
     showNotice.success('settings.sections.mcp.feedback.urlCopied', 1000)
   })
 
@@ -363,6 +430,93 @@ const SettingMcp = ({ onError }: Props) => {
         >
           <Switch edge="end" />
         </GuardState>
+      </SettingItem>
+
+      <SettingItem
+        data-setting-target="settings.sections.mcp.toggles.humanConfirm"
+        label={t('settings.sections.mcp.toggles.humanConfirm')}
+        secondary={t('settings.sections.mcp.toggles.humanConfirmHint')}
+      >
+        <GuardState
+          value={state?.require_human_confirmation ?? false}
+          valueProps="checked"
+          onCatch={onError}
+          onFormat={switchChangeValue}
+          onChange={(v) => {
+            setState((prev) =>
+              prev ? { ...prev, require_human_confirmation: v } : prev,
+            )
+          }}
+          onGuard={async (v) => {
+            try {
+              await applyOptions({ require_human_confirmation: v })
+            } catch (err) {
+              setState((prev) =>
+                prev ? { ...prev, require_human_confirmation: !v } : prev,
+              )
+              throw err
+            }
+          }}
+        >
+          <Switch edge="end" />
+        </GuardState>
+      </SettingItem>
+
+      <SettingItem
+        data-setting-target="settings.sections.mcp.fields.disabledGroups"
+        label={t('settings.sections.mcp.fields.disabledGroups')}
+        secondary={t('settings.sections.mcp.fields.disabledGroupsHint')}
+      >
+        <Box sx={{ display: 'flex', flexWrap: 'wrap' }}>
+          {DISABLED_GROUP_IDS.map((group) => (
+            <FormControlLabel
+              key={group}
+              label={t(GROUP_LABEL_KEYS[group])}
+              control={
+                <Switch
+                  size="small"
+                  checked={state?.disabled_tool_groups.includes(group) ?? false}
+                  onChange={(_, checked) => {
+                    if (!state) return
+                    const nextGroups = checked
+                      ? [...state.disabled_tool_groups, group]
+                      : state.disabled_tool_groups.filter((g) => g !== group)
+                    applyOptions({ disabled_tool_groups: nextGroups }).catch(
+                      onError,
+                    )
+                  }}
+                />
+              }
+            />
+          ))}
+        </Box>
+      </SettingItem>
+
+      <SettingItem
+        data-setting-target="settings.sections.mcp.fields.allowedHosts"
+        label={t('settings.sections.mcp.fields.allowedHosts')}
+        secondary={t('settings.sections.mcp.fields.allowedHostsHint')}
+      >
+        <TextField
+          size="small"
+          sx={{ width: 220, mr: 1 }}
+          placeholder="tunnel.example.com"
+          value={hostsText}
+          onChange={(e) => setHostsText(e.target.value)}
+        />
+        <Button
+          size="small"
+          variant="outlined"
+          onClick={() => {
+            const hosts = hostsText
+              .split(/[,\s]+/)
+              .map((h) => h.trim())
+              .filter(Boolean)
+            applyOptions({ allowed_hosts: hosts }).catch(onError)
+          }}
+        >
+          {t('settings.sections.mcp.actions.save')}
+        </Button>
       </SettingItem>
 
       <SettingItem

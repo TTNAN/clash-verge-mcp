@@ -162,7 +162,9 @@
         "confirmation": "Require Confirmation",
         "confirmationHint": "Destructive and write tools return a one-time token that must be confirmed",
         "readOnly": "Read-Only Mode",
-        "readOnlyHint": "Only query tools work; every write is rejected. For untrusted clients"
+        "readOnlyHint": "Only query tools work; every write is rejected. For untrusted clients",
+        "humanConfirm": "Require in-client confirmation",
+        "humanConfirmHint": "Clients without elicitation support are refused destructive actions; no fallback token is issued"
       },
       "fields": {
         "port": "Listen Port",
@@ -174,7 +176,11 @@
         "audit": "Recent Activity",
         "auditEmpty": "No calls recorded yet",
         "clientConfig": "Client Config",
-        "clientConfigHint": "Copy a ready-made MCP client config (current address and token); for ChatGPT connectors copy the server URL and enable OAuth"
+        "clientConfigHint": "Copy a ready-made MCP client config (current address and token); for ChatGPT connectors copy the server URL and enable OAuth",
+        "disabledGroups": "Disabled tool groups",
+        "disabledGroupsHint": "Reject entire groups of tools; they are also hidden from the tool list",
+        "allowedHosts": "Tunnel domain allowlist",
+        "allowedHostsHint": "Reverse-tunnel domains allowed in the Host header (comma-separated); others get a 403 from the DNS-rebinding guard"
       },
       "statuses": {
         "listening": "Listening at {{addr}}",
@@ -188,7 +194,8 @@
         "refresh": "Refresh",
         "copyConfig": "Copy JSON config",
         "copyUrl": "Copy server URL",
-        "viewTools": "View tool catalog"
+        "viewTools": "View tool catalog",
+        "save": "Save"
       },
       "feedback": {
         "updated": "MCP settings updated",
@@ -214,6 +221,12 @@
       "auditFilter": {
         "toolPlaceholder": "Filter by tool",
         "outcomeAll": "All outcomes"
+      },
+      "groups": {
+        "query": "Query",
+        "write": "Write",
+        "destructive": "Destructive",
+        "network": "Network"
       }
     }
   },

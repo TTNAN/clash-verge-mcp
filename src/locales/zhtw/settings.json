@@ -162,7 +162,9 @@
         "confirmation": "寫入需確認",
         "confirmationHint": "破壞性與寫入類工具會回傳一次性權杖，需確認後才執行",
         "readOnly": "唯讀模式",
-        "readOnlyHint": "僅允許查詢工具，所有寫入一律拒絕。用於不可信任用戶端"
+        "readOnlyHint": "僅允許查詢工具，所有寫入一律拒絕。用於不可信任用戶端",
+        "humanConfirm": "強制用戶端內確認",
+        "humanConfirmHint": "不支援 elicitation 的用戶端一律拒絕破壞性操作，不發放後備確認權杖"
       },
       "fields": {
         "port": "監聽埠",
@@ -174,7 +176,11 @@
         "audit": "最近呼叫記錄",
         "auditEmpty": "暫無呼叫記錄",
         "clientConfig": "用戶端設定",
-        "clientConfigHint": "一鍵複製 MCP 用戶端設定（含目前位址與權杖）；ChatGPT 連接器請複製連接位址並開啟 OAuth"
+        "clientConfigHint": "一鍵複製 MCP 用戶端設定（含目前位址與權杖）；ChatGPT 連接器請複製連接位址並開啟 OAuth",
+        "disabledGroups": "停用工具組",
+        "disabledGroupsHint": "整組拒絕對應類別的工具，並同時從工具清單隱藏",
+        "allowedHosts": "隧道網域白名單",
+        "allowedHostsHint": "經反向隧道存取時填寫隧道網域（逗號分隔），否則 DNS 重新綁定防護會拒絕請求"
       },
       "statuses": {
         "listening": "監聽中：{{addr}}",
@@ -188,7 +194,8 @@
         "refresh": "重新整理",
         "copyConfig": "複製 JSON 設定",
         "copyUrl": "複製連接位址",
-        "viewTools": "檢視工具清單"
+        "viewTools": "檢視工具清單",
+        "save": "儲存"
       },
       "feedback": {
         "updated": "MCP 設定已更新",
@@ -214,6 +221,12 @@
       "auditFilter": {
         "toolPlaceholder": "按工具名過濾",
         "outcomeAll": "全部結果"
+      },
+      "groups": {
+        "query": "查詢",
+        "write": "寫入",
+        "destructive": "破壞性",
+        "network": "連網"
       }
     }
   },

@@ -15,17 +15,27 @@ pub async fn set_mcp_config(enabled: bool, port: u16) -> CmdResult<crate::feat::
     crate::feat::mcp::apply_mcp_config(enabled, port).await.stringify_err()
 }
 
-/// Apply the oauth/confirmation/read-only switches; restarts the server when running.
+/// Apply the oauth/confirmation/read-only switches plus tool-group, human-confirmation and tunnel settings; restarts the server when running.
 #[tauri::command]
 #[specta::specta]
 pub async fn set_mcp_options(
     oauth_enabled: bool,
     require_confirmation: bool,
     read_only: bool,
+    require_human_confirmation: bool,
+    disabled_tool_groups: Vec<String>,
+    allowed_hosts: Vec<String>,
 ) -> CmdResult<crate::feat::mcp::McpStateView> {
-    crate::feat::mcp::apply_mcp_options(oauth_enabled, require_confirmation, read_only)
-        .await
-        .stringify_err()
+    crate::feat::mcp::apply_mcp_options(
+        oauth_enabled,
+        require_confirmation,
+        read_only,
+        require_human_confirmation,
+        disabled_tool_groups,
+        allowed_hosts,
+    )
+    .await
+    .stringify_err()
 }
 
 /// Generate a fresh bearer token and restart the server if running.
@@ -35,9 +45,13 @@ pub async fn regenerate_mcp_token() -> CmdResult<crate::feat::mcp::McpStateView>
     crate::feat::mcp::regenerate_mcp_token().await.stringify_err()
 }
 
-/// Newest `lines` audit entries (default 20), oldest first.
+/// Newest `lines` audit entries (default 20), oldest first; with `tool` or `outcome` filters, rotated backups are searched too.
 #[tauri::command]
 #[specta::specta]
-pub fn get_mcp_audit_tail(lines: Option<u32>) -> Vec<crate::feat::mcp::McpAuditEntryView> {
-    crate::feat::mcp::mcp_audit_tail(lines.unwrap_or(20) as usize)
+pub fn get_mcp_audit_tail(
+    lines: Option<u32>,
+    tool: Option<String>,
+    outcome: Option<String>,
+) -> Vec<crate::feat::mcp::McpAuditEntryView> {
+    crate::feat::mcp::mcp_audit_tail(lines.unwrap_or(20) as usize, tool, outcome)
 }
